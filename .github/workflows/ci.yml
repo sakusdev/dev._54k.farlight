@@ -48,7 +48,7 @@ jobs:
         run: cargo build --release --bin farlight-worker
 
       - name: Upload worker binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: farlight-worker-linux-x86_64
           path: rust-backend/target/release/farlight-worker
@@ -84,7 +84,7 @@ jobs:
           fi
 
       - name: Upload NeoForge Mod JAR
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: farlight-neoforge-1.21.1
           path: |
