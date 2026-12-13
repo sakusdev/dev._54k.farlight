@@ -34,7 +34,7 @@ serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 
 # Compression
-lz4_flex = "0.11"
+lz4_flex = "0.14"
 zstd = "0.13"
 
 # Cryptography & hashing
