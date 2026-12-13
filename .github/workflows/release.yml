@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-rust:
+    name: Build Worker (${{ matrix.target_name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            bin_name: farlight-worker
+            archive_ext: tar.gz
+          - os: ubuntu-24.04-arm
+            target_name: linux-aarch64
+            bin_name: farlight-worker
+            archive_ext: tar.gz
+          - os: windows-latest
+            target_name: windows-x86_64
+            bin_name: farlight-worker.exe
+            archive_ext: zip
+          - os: macos-latest
+            target_name: macos-aarch64
+            bin_name: farlight-worker
+            archive_ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-backend -> target
+
+      - name: Build release binary
+        working-directory: rust-backend
+        run: cargo build --release --bin farlight-worker
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist/farlight-worker-${{ matrix.target_name }}
+          cp rust-backend/target/release/${{ matrix.bin_name }} dist/farlight-worker-${{ matrix.target_name }}/
+          cp rust-backend/farlight-worker.toml README.md PROTOCOL.md dist/farlight-worker-${{ matrix.target_name }}/
+          tar -C dist -czf dist/farlight-worker-${{ matrix.target_name }}.tar.gz farlight-worker-${{ matrix.target_name }}
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "dist/farlight-worker-${{ matrix.target_name }}"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "rust-backend/target/release/${{ matrix.bin_name }}" "$dir/"
+          Copy-Item "rust-backend/farlight-worker.toml", "README.md", "PROTOCOL.md" "$dir/"
+          Compress-Archive -Path "$dir" -DestinationPath "dist/farlight-worker-${{ matrix.target_name }}.zip"
+
+      - name: Upload worker archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-${{ matrix.target_name }}
+          path: dist/farlight-worker-${{ matrix.target_name }}.${{ matrix.archive_ext }}
+
+  build-mod:
+    name: Build NeoForge 1.21.1 Mod
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: neoforge-mod
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Build Mod JAR
+        run: |
+          if [ -x "./gradlew" ]; then
+            ./gradlew build --no-daemon --stacktrace
+          else
+            gradle build --no-daemon --stacktrace
+          fi
+
+      - name: Upload Mod JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: neoforge-mod
+          path: |
+            neoforge-mod/build/libs/*.jar
+            !neoforge-mod/build/libs/*-sources.jar
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-rust, build-mod]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

@@ -1,0 +1,39 @@
+# Farlight Phase 1 Rust Worker Server Configuration
+
+[runtime]
+# Dedicated Tokio async I/O worker threads (recommended: 2-4)
+io_worker_threads = 2
+# Dedicated Rayon compute pool threads (0 = auto: remaining logical CPU cores)
+compute_threads = 0
+
+[plane_a]
+# Unix Domain Socket path for same-host Minecraft server <-> Rust worker IPC (Unix only)
+unix_socket = "/tmp/farlight-worker.sock"
+# TCP listen address for remote or Windows Minecraft server connections
+tcp_bind = "127.0.0.1:25580"
+# Maximum permitted framed message payload size (bytes)
+max_frame_bytes = 16777216
+
+[plane_b]
+# UDP bind address for QUIC client LOD streaming
+quic_bind = "0.0.0.0:25581"
+# Optional TLS certificate & key PEM files. If omitted, a self-signed dev cert is generated via rcgen.
+# cert_pem_path = "/etc/farlight/cert.pem"
+# key_pem_path = "/etc/farlight/key.pem"
+self_signed_san = ["localhost", "127.0.0.1"]
+max_concurrent_bidi_streams = 256
+
+[storage]
+# Embedded redb database file for persistent LOD tiles and block delta overrides
+db_path = "./data/farlight-lod.redb"
+# Zstd compression level for LOD quads (1-19; 3 is fast with high ratio)
+zstd_level = 3
+
+[metrics]
+# Prometheus HTTP scrape endpoint (/metrics and /healthz)
+enabled = true
+http_bind = "127.0.0.1:9100"
+
+[auth]
+# Clock skew tolerance (seconds) when verifying Plane B HMAC-SHA256 client tokens
+clock_skew_secs = 30

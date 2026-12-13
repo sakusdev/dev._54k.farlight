@@ -1,0 +1,11 @@
+[package]
+name = "mc-worldgen-simd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mc-rng.workspace = true
+mc-worldgen-ir.workspace = true
+mc-biome.workspace = true
+wide.workspace = true

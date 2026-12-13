@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mc-proto",
+    "crates/mc-rng",
+    "crates/mc-worldgen-ir",
+    "crates/mc-worldgen-simd",
+    "crates/mc-biome",
+    "crates/mc-chunk",
+    "crates/mc-lod",
+    "crates/mc-storage",
+    "crates/mc-worker-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+mc-proto = { path = "crates/mc-proto" }
+mc-rng = { path = "crates/mc-rng" }
+mc-worldgen-ir = { path = "crates/mc-worldgen-ir" }
+mc-worldgen-simd = { path = "crates/mc-worldgen-simd" }
+mc-biome = { path = "crates/mc-biome" }
+mc-chunk = { path = "crates/mc-chunk" }
+mc-lod = { path = "crates/mc-lod" }
+mc-storage = { path = "crates/mc-storage" }
+
+# Serialization & binary framing
+bytes = "1.7"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+
+# Compression
+lz4_flex = "0.11"
+zstd = "0.13"
+
+# Cryptography & hashing
+hmac = "0.12"
+sha2 = "0.10"
+md5 = "0.7"
+ahash = "0.8"
+
+# SIMD & parallelism
+wide = "0.7"
+rayon = "1.10"
+dashmap = "6.1"
+parking_lot = "0.12"
+
+# Async networking & QUIC
+tokio = { version = "1.40", features = ["full"] }
+quinn = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.13"
+
+# Storage
+redb = "2.1"
+
+# Observability & CLI
+thiserror = "1.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4.5", features = ["derive"] }
+
+[profile.release]
+# Strict IEEE 754 determinism:
+# - Never enable fast-math or unsafe FP contraction.
+# - FMA instruction generation is disabled in `.cargo/config.toml` (`-C target-feature=-fma`).
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,41 @@
+# Rust
+/rust-backend/target/
+**/*.rs.bk
+*.pdb
+
+# Farlight runtime data & local secrets
+*.redb
+*.redb-wal
+farlight-worker.local.toml
+*.pem
+*.key
+*.crt
+
+# Gradle / NeoForge
+/neoforge-mod/.gradle/
+/neoforge-mod/build/
+/neoforge-mod/run/
+/neoforge-mod/runs/
+/neoforge-mod/out/
+/neoforge-mod/logs/
+!**/gradle/wrapper/gradle-wrapper.jar
+
+# IDEs & Editors
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.classpath
+.project
+.factorypath
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log

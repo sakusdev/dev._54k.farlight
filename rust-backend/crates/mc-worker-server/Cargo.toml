@@ -1,0 +1,36 @@
+[package]
+name = "mc-worker-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Farlight async worker server: Plane A (UDS/TCP), Plane B (QUIC LOD streaming), 4-tier Rayon scheduler, and Prometheus metrics"
+
+[[bin]]
+name = "farlight-worker"
+path = "src/main.rs"
+
+[dependencies]
+mc-proto = { workspace = true }
+mc-worldgen-ir = { workspace = true }
+mc-worldgen-simd = { workspace = true }
+mc-biome = { workspace = true }
+mc-chunk = { workspace = true }
+mc-lod = { workspace = true }
+mc-storage = { workspace = true }
+
+anyhow = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+quinn = { workspace = true }
+rayon = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+zstd = { workspace = true }

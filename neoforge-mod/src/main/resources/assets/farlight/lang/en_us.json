@@ -1,0 +1,22 @@
+{
+  "modmenu.nameTranslation.farlight": "Farlight",
+  "modmenu.descriptionTranslation.farlight": "Offloads world generation and distant LOD meshing to an external Rust backend over QUIC.",
+  "farlight.configuration.title": "Farlight Configuration",
+  "farlight.configuration.section.farlight.client.toml": "Client LOD Settings",
+  "farlight.configuration.section.farlight.client.toml.title": "Client LOD & Rendering",
+  "farlight.configuration.lodEnabled": "Enable Distant LOD Rendering",
+  "farlight.configuration.lodEnabled.tooltip": "Toggle GPU-accelerated distant terrain rendering streamed from the Farlight Rust backend.",
+  "farlight.configuration.lodMaxDistanceChunks": "Maximum LOD Distance (Chunks)",
+  "farlight.configuration.lodMaxDistanceChunks.tooltip": "Maximum view distance for streamed LOD tiles in chunks (up to 512).",
+  "farlight.configuration.ssboInitialMb": "Initial LOD SSBO Size (MB)",
+  "farlight.configuration.ssboInitialMb.tooltip": "Initial GPU slab buffer capacity for PackedLodQuad geometry before dynamic growth.",
+  "farlight.configuration.quicVerifyTls": "Verify QUIC TLS Certificate",
+  "farlight.configuration.quicVerifyTls.tooltip": "Validate server TLS certificates on Plane B QUIC connections. Disable only for self-signed development workers.",
+  "farlight.hud.status.connected": "Farlight LOD: Connected (%s)",
+  "farlight.hud.status.connecting": "Farlight LOD: Connecting...",
+  "farlight.hud.status.disconnected": "Farlight LOD: Disconnected",
+  "farlight.hud.status.auth_failed": "Farlight LOD: Authentication failed (%s)",
+  "farlight.hud.debug.tiles": "LOD Tiles: %d loaded / %d visible (%d in-flight)",
+  "farlight.hud.debug.quads": "LOD Quads: %d (SSBO: %d / %d MB)",
+  "farlight.hud.debug.sodium": "Renderer Bridge: %s"
+}

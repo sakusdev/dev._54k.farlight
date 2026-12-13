@@ -1,0 +1,22 @@
+{
+  "modmenu.nameTranslation.farlight": "Farlight",
+  "modmenu.descriptionTranslation.farlight": "地形生成および遠景LODメッシュ配信を外部Rustバックエンド（QUIC）へオフロードします。",
+  "farlight.configuration.title": "Farlight 設定",
+  "farlight.configuration.section.farlight.client.toml": "クライアント LOD 設定",
+  "farlight.configuration.section.farlight.client.toml.title": "クライアント LOD・描画設定",
+  "farlight.configuration.lodEnabled": "遠景 LOD 描画を有効化",
+  "farlight.configuration.lodEnabled.tooltip": "Farlight Rust バックエンドからストリーミングされた遠景LOD地形をGPU SSBOで描画します。",
+  "farlight.configuration.lodMaxDistanceChunks": "最大 LOD 描画距離（チャンク）",
+  "farlight.configuration.lodMaxDistanceChunks.tooltip": "ストリーミングする遠景LODタイルの最大表示距離（最大 512 チャンク）。",
+  "farlight.configuration.ssboInitialMb": "初期 LOD SSBO 容量（MB）",
+  "farlight.configuration.ssboInitialMb.tooltip": "PackedLodQuad 格納用GPUスラブバッファの初期サイズ（超過時は自動拡張）。",
+  "farlight.configuration.quicVerifyTls": "QUIC TLS 証明書を検証",
+  "farlight.configuration.quicVerifyTls.tooltip": "Plane B QUIC 接続時のサーバーTLS証明書を検証します。自己署名開発環境でのみ無効化してください。",
+  "farlight.hud.status.connected": "Farlight LOD: 接続済み (%s)",
+  "farlight.hud.status.connecting": "Farlight LOD: 接続中...",
+  "farlight.hud.status.disconnected": "Farlight LOD: 未接続",
+  "farlight.hud.status.auth_failed": "Farlight LOD: 認証失敗 (%s)",
+  "farlight.hud.debug.tiles": "LOD タイル: %d 読込済 / %d 描画中 (取得中 %d)",
+  "farlight.hud.debug.quads": "LOD クワッド: %d (SSBO: %d / %d MB)",
+  "farlight.hud.debug.sodium": "描画ブリッジ: %s"
+}

@@ -1,0 +1,10 @@
+[package]
+name = "mc-lod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Farlight LOD voxel downsampling, 2D/3D greedy meshing, and incremental tile updates"
+
+[dependencies]
+mc-proto = { workspace = true }
+thiserror = { workspace = true }

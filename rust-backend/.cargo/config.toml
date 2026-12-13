@@ -1,0 +1,25 @@
+# Farlight Phase 1 - Strict IEEE 754 Floating-Point Determinism Configuration
+#
+# To maintain bit-for-bit parity with Minecraft 1.21.1's Java worldgen
+# (NoiseRouter, ImprovedNoise, PerlinNoise, Mth.lerp) and eliminate chunk
+# boundary seams against vanilla-generated chunks:
+#
+# 1. Disable hardware Fused Multiply-Add (FMA) on x86_64 targets so LLVM cannot
+#    fuse `a * b + c` into a single-rounding FMA instruction. Java's strictfp /
+#    JVM scalar `a * b + c` performs two IEEE 754 roundings.
+# 2. Never enable `-C llvm-args=-enable-unsafe-fp-math` or fast-math flags.
+# 3. Never call `f64::mul_add` in worldgen noise or interpolation math.
+# 4. On AArch64 targets, Rust/LLVM defaults to `-ffp-contract=off` (no implicit
+#    FMA contraction) unless `mul_add` is explicitly invoked.
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=-fma"]
+
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=-fma"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=-fma"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "target-feature=-fma"]
