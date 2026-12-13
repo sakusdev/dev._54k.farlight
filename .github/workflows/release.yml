@@ -72,7 +72,7 @@ jobs:
           Compress-Archive -Path "$dir" -DestinationPath "dist/farlight-worker-${{ matrix.target_name }}.zip"
 
       - name: Upload worker archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: worker-${{ matrix.target_name }}
           path: dist/farlight-worker-${{ matrix.target_name }}.${{ matrix.archive_ext }}
@@ -107,7 +107,7 @@ jobs:
           fi
 
       - name: Upload Mod JAR
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: neoforge-mod
           path: |
