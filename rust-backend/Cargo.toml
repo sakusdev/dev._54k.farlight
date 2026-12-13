@@ -44,7 +44,7 @@ md5 = "0.7"
 ahash = "0.8"
 
 # SIMD & parallelism
-wide = "0.7"
+wide = "1.7"
 rayon = "1.10"
 dashmap = "6.1"
 parking_lot = "0.12"
