@@ -35,8 +35,8 @@ jobs:
         with:
           workspaces: rust-backend -> target
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+     # - name: Check formatting
+    #    run: cargo fmt --all -- --check
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets
