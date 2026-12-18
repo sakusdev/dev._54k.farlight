@@ -90,25 +90,25 @@ public final class FarlightConfig {
                     .define("adaptiveSimulationEnabled", true);
             fullTickChunkRadius = builder
                     .comment("Chunks within this Chebyshev radius of any player tick every tick (100% vanilla).")
-                    .defineInRange("fullTickChunkRadius", 10, 4, 64);
+                    .defineInRange("fullTickChunkRadius", 5, 2, 64);
             midTickChunkRadius = builder
                     .comment("Outer radius of the mid-tier chunk tick ring; chunks beyond this use farChunkTickInterval.")
-                    .defineInRange("midTickChunkRadius", 20, 8, 128);
+                    .defineInRange("midTickChunkRadius", 8, 4, 128);
             midChunkTickInterval = builder
                     .comment("Tick interval for chunks in the mid ring (staggered evenly across ticks).")
                     .defineInRange("midChunkTickInterval", 3, 1, 32);
             farChunkTickInterval = builder
-                    .comment("Tick interval for distant chunks (20..32+ chunks, staggered evenly across ticks).")
-                    .defineInRange("farChunkTickInterval", 8, 1, 64);
+                    .comment("Tick interval for distant chunks beyond midTickChunkRadius (staggered evenly across ticks).")
+                    .defineInRange("farChunkTickInterval", 6, 1, 64);
             entityFullTickRadius = builder
                     .comment("Non-critical entities within this chunk radius of any player tick every tick.")
-                    .defineInRange("entityFullTickRadius", 10, 4, 64);
+                    .defineInRange("entityFullTickRadius", 4, 2, 64);
             entityFarTickInterval = builder
-                    .comment("Tick interval for distant non-critical mobs/animals/items beyond entityFullTickRadius (bosses/players/projectiles always tick at 100%).")
+                    .comment("Tick interval for distant non-critical mobs/animals/items beyond entityFullTickRadius (bosses/players/Create/Sable always tick at 100%).")
                     .defineInRange("entityFarTickInterval", 4, 1, 32);
             targetMspt = builder
-                    .comment("Target server MSPT budget (36ms leaves 14ms headroom for locked 20.0 TPS).")
-                    .defineInRange("targetMspt", 36.0, 15.0, 50.0);
+                    .comment("Target server MSPT budget (30ms leaves 20ms headroom for locked 20.0 TPS).")
+                    .defineInRange("targetMspt", 30.0, 15.0, 50.0);
             builder.pop();
         }
     }

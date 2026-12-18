@@ -304,7 +304,16 @@ public final class ServerTickOptimizer {
 
     private static boolean computeProtectedEntityType(EntityType<?> type) {
         ResourceLocation key = BuiltInRegistries.ENTITY_TYPE.getKey(type);
-        if ("twilightforest".equals(key.getNamespace())) {
+        String ns = key.getNamespace();
+        // Always protect physics/contraption/sublevel entities (Sable, Create Aeronautics, Create, Valkyrien Skies)
+        if ("sable".equals(ns)
+                || "aeronautics".equals(ns)
+                || "createaeronautics".equals(ns)
+                || "create".equals(ns)
+                || "valkyrienskies".equals(ns)) {
+            return true;
+        }
+        if ("twilightforest".equals(ns)) {
             String path = key.getPath();
             return path.contains("naga") || path.contains("lich") || path.contains("hydra")
                     || path.contains("ur_ghast") || path.contains("snow_queen")
