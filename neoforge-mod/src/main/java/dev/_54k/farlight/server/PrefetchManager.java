@@ -1,7 +1,5 @@
 package dev._54k.farlight.server;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import dev._54k.farlight.FarlightConfig;
 import dev._54k.farlight.net.PlaneAClient;
 import dev._54k.farlight.proto.ChunkPayload;
@@ -14,9 +12,10 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.phys.Vec3;
 
-import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,15 +39,57 @@ public final class PrefetchManager {
     public record PrefetchKey(int worldCtxId, long chunkPosLong) {
     }
 
-    private final Cache<PrefetchKey, ChunkPayload> cache = Caffeine.newBuilder()
-            .maximumSize(512)
-            .expireAfterWrite(Duration.ofSeconds(30))
-            .build();
+    private record TimedEntry<V>(V value, long expiresAtMs) {
+        boolean isExpired(long nowMs) {
+            return nowMs >= expiresAtMs;
+        }
+    }
 
-    private final Cache<PrefetchKey, Boolean> recentlySubmitted = Caffeine.newBuilder()
-            .maximumSize(2048)
-            .expireAfterWrite(Duration.ofSeconds(15))
-            .build();
+    private static final class BoundedTtlCache<K, V> {
+        private final long ttlMs;
+        private final Map<K, TimedEntry<V>> map;
+
+        BoundedTtlCache(int maxSize, long ttlMs) {
+            this.ttlMs = ttlMs;
+            this.map = Collections.synchronizedMap(new LinkedHashMap<>(Math.min(maxSize, 256), 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<K, TimedEntry<V>> eldest) {
+                    return size() > maxSize;
+                }
+            });
+        }
+
+        void put(K key, V value) {
+            map.put(key, new TimedEntry<>(value, System.currentTimeMillis() + ttlMs));
+        }
+
+        V getIfPresent(K key) {
+            TimedEntry<V> entry = map.get(key);
+            if (entry == null) {
+                return null;
+            }
+            if (entry.isExpired(System.currentTimeMillis())) {
+                map.remove(key);
+                return null;
+            }
+            return entry.value();
+        }
+
+        V take(K key) {
+            TimedEntry<V> entry = map.remove(key);
+            if (entry == null || entry.isExpired(System.currentTimeMillis())) {
+                return null;
+            }
+            return entry.value();
+        }
+
+        void invalidateAll() {
+            map.clear();
+        }
+    }
+
+    private final BoundedTtlCache<PrefetchKey, ChunkPayload> cache = new BoundedTtlCache<>(512, 30_000L);
+    private final BoundedTtlCache<PrefetchKey, Boolean> recentlySubmitted = new BoundedTtlCache<>(2048, 15_000L);
 
     private final Map<UUID, Vec3> lastPlayerPos = new ConcurrentHashMap<>();
     private int tickCounter = 0;
@@ -65,12 +106,7 @@ public final class PrefetchManager {
      * Retrieves and removes a prefetched {@link ChunkPayload} if present in the cache.
      */
     public ChunkPayload takePrefetched(int worldCtxId, long chunkPosLong) {
-        PrefetchKey key = new PrefetchKey(worldCtxId, chunkPosLong);
-        ChunkPayload payload = cache.getIfPresent(key);
-        if (payload != null) {
-            cache.invalidate(key);
-        }
-        return payload;
+        return cache.take(new PrefetchKey(worldCtxId, chunkPosLong));
     }
 
     public void tick(MinecraftServer server, PlaneAClient client, FarlightServerManager manager) {

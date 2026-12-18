@@ -77,15 +77,8 @@ configurations {
 }
 
 dependencies {
-    // Compression (LZ4 for Plane A chunk batch transport)
-    implementation "org.lz4:lz4-java:${lz4_version}"
-    jarJar("org.lz4:lz4-java:${lz4_version}")
-    additionalRuntimeClasspath "org.lz4:lz4-java:${lz4_version}"
-
-    // Bounded prefetch cache
-    implementation "com.github.ben-manes.caffeine:caffeine:${caffeine_version}"
-    jarJar("com.github.ben-manes.caffeine:caffeine:${caffeine_version}")
-    additionalRuntimeClasspath "com.github.ben-manes.caffeine:caffeine:${caffeine_version}"
+    // Minecraft 1.21.1 already provides org.lz4:lz4-java:1.8.0 on the runtime module layer.
+    // Keep zero jarJar dependencies so Farlight never causes JPMS duplicate-module conflicts.
 }
 
 tasks.withType(ProcessResources).configureEach {
