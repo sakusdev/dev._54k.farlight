@@ -7,7 +7,6 @@ import dev._54k.farlight.proto.ChunkPayload;
 import dev._54k.farlight.proto.ProtocolConstants;
 import dev._54k.farlight.proto.WorldContextPayload;
 import dev._54k.farlight.proto.WorldOffloadMode;
-import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -16,11 +15,11 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.neoforged.bus.api.IEventBus;
+import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
@@ -28,6 +27,7 @@ import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -35,8 +35,8 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Central server-side coordinator managing the {@link PlaneAClient}, per-dimension
- * {@link WorldContextState} registrations, {@link PrefetchManager}, {@link BlockDeltaTracker},
- * and {@link AuthTokenManager}.
+ * {@link WorldContextState} registrations, {@link PrefetchManager}, and
+ * {@link ServerTickOptimizer} for 64-128 chunk server operation.
  */
 public final class FarlightServerManager {
     private static final FarlightServerManager INSTANCE = new FarlightServerManager();
@@ -46,11 +46,10 @@ public final class FarlightServerManager {
     private final Map<ResourceKey<Level>, ServerLevel> loadedLevels = new ConcurrentHashMap<>();
 
     private final PrefetchManager prefetchManager = new PrefetchManager();
-    private final BlockDeltaTracker blockDeltaTracker = new BlockDeltaTracker();
-    private final AuthTokenManager authTokenManager = new AuthTokenManager();
+    private final ServerTickOptimizer tickOptimizer = new ServerTickOptimizer();
+    private final EmbeddedWorkerManager embeddedWorkerManager = new EmbeddedWorkerManager();
 
     private volatile PlaneAClient planeAClient;
-    private volatile MinecraftServer activeServer;
 
     private FarlightServerManager() {
     }
@@ -63,10 +62,10 @@ public final class FarlightServerManager {
         eventBus.addListener(INSTANCE::onServerAboutToStart);
         eventBus.addListener(INSTANCE::onLevelLoad);
         eventBus.addListener(INSTANCE::onServerStopping);
+        eventBus.addListener(INSTANCE::onServerTickPre);
         eventBus.addListener(INSTANCE::onServerTickPost);
-        eventBus.addListener(INSTANCE::onPlayerLoggedIn);
         eventBus.addListener(INSTANCE::onPlayerLoggedOut);
-        eventBus.addListener(INSTANCE::onPlayerChangedDimension);
+        eventBus.addListener(INSTANCE::onRegisterCommands);
     }
 
     /**
@@ -147,12 +146,21 @@ public final class FarlightServerManager {
     }
 
     private void onServerAboutToStart(ServerAboutToStartEvent event) {
-        this.activeServer = event.getServer();
         contextsByDimension.clear();
         contextsByGenerator.clear();
         loadedLevels.clear();
         prefetchManager.clear();
-        blockDeltaTracker.clear();
+        tickOptimizer.clear();
+
+        if (!FarlightConfig.SERVER.backendEnabled.get()) {
+            FarlightMod.LOGGER.info("Farlight Rust Plane A backend disabled by config; running adaptive simulation throttling only");
+            this.planeAClient = null;
+            return;
+        }
+
+        if (FarlightConfig.SERVER.embeddedWorkerEnabled.get()) {
+            embeddedWorkerManager.start(event.getServer().getServerDirectory());
+        }
 
         PlaneAClient client = new PlaneAClient(
                 FarlightConfig.SERVER.backendTransport.get(),
@@ -164,7 +172,6 @@ public final class FarlightServerManager {
         );
         client.setUnsolicitedChunkListener(prefetchManager::onChunkPayloadReceived);
         client.setOnConnectedCallback(() -> {
-            authTokenManager.syncActiveKey(client);
             for (WorldContextState state : contextsByDimension.values()) {
                 registerContextWithBackend(client, state);
             }
@@ -180,9 +187,12 @@ public final class FarlightServerManager {
         loadedLevels.put(serverLevel.dimension(), serverLevel);
 
         ChunkGenerator generator = serverLevel.getChunkSource().getGenerator();
-        if (!(generator instanceof NoiseBasedChunkGenerator noiseGen)) {
-            FarlightMod.LOGGER.info("Skipping Farlight offload for dimension {} (non-noise generator: {})",
-                    serverLevel.dimension().location(), generator.getClass().getSimpleName());
+        if (!(generator instanceof NoiseBasedChunkGenerator noiseGen)
+                || generator.getClass() != NoiseBasedChunkGenerator.class) {
+            // Safely skip custom/modded generators (e.g. Twilight Forest's ChunkGeneratorTwilight)
+            // so custom structures, hollow hills, and biomes generate unmodified.
+            FarlightMod.LOGGER.info("Skipping Farlight worldgen offload for dimension {} (custom generator: {})",
+                    serverLevel.dimension().location(), generator.getClass().getName());
             return;
         }
 
@@ -192,7 +202,7 @@ public final class FarlightServerManager {
         contextsByGenerator.put(noiseGen, state);
 
         if (exported.hasUnsupportedDensityNodes()) {
-            FarlightMod.LOGGER.warn("Dimension {} has unsupported DensityFunction nodes ({}); backend will mark Unsupported",
+            FarlightMod.LOGGER.warn("Dimension {} has unsupported DensityFunction nodes ({}); falling back to vanilla generation",
                     serverLevel.dimension().location(), exported.unsupportedReasons());
         }
 
@@ -216,67 +226,50 @@ public final class FarlightServerManager {
                         return;
                     }
                     state.applyAck(ack);
-                    FarlightMod.LOGGER.info("Registered Farlight world context for {} -> ctx_id={}, mode={}",
-                            state.dimension().location(), ack.worldCtxId(), ack.mode());
-
-                    MinecraftServer srv = this.activeServer;
-                    if (srv != null) {
-                        srv.execute(() -> {
-                            for (ServerPlayer player : srv.getPlayerList().getPlayers()) {
-                                if (player.serverLevel().dimension().equals(state.dimension())) {
-                                    authTokenManager.pushAuthToken(player, this);
-                                }
-                            }
-                        });
-                    }
+                    FarlightMod.LOGGER.info("Registered Farlight world context for {} -> ctx_id={}, mode={} ({})",
+                            state.dimension().location(), ack.worldCtxId(), ack.mode(), ack.message());
                 });
     }
 
     private void onServerStopping(ServerStoppingEvent event) {
         PlaneAClient client = this.planeAClient;
         if (client != null) {
-            blockDeltaTracker.flushNow(client, this);
             client.close();
             this.planeAClient = null;
         }
+        embeddedWorkerManager.stop();
         prefetchManager.clear();
-        blockDeltaTracker.clear();
+        tickOptimizer.clear();
         contextsByDimension.clear();
         contextsByGenerator.clear();
         loadedLevels.clear();
-        this.activeServer = null;
+    }
+
+    private void onServerTickPre(ServerTickEvent.Pre event) {
+        tickOptimizer.onServerTickPre(event.getServer());
     }
 
     private void onServerTickPost(ServerTickEvent.Post event) {
+        tickOptimizer.onServerTickPost();
         PlaneAClient client = this.planeAClient;
-        if (client == null) {
-            return;
-        }
-        MinecraftServer server = event.getServer();
-        prefetchManager.tick(server, client, this);
-        blockDeltaTracker.tickFlush(client, this);
-        if (server.getTickCount() % 200 == 0 && client.isConnected()) {
-            authTokenManager.tick(server, client, this);
-        }
-    }
-
-    private void onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {
-        if (event.getEntity() instanceof ServerPlayer player) {
-            authTokenManager.pushAuthToken(player, this);
+        if (client != null) {
+            MinecraftServer server = event.getServer();
+            prefetchManager.tick(server, client, this);
         }
     }
 
     private void onPlayerLoggedOut(PlayerEvent.PlayerLoggedOutEvent event) {
         if (event.getEntity() instanceof ServerPlayer player) {
-            authTokenManager.onPlayerLogout(player.getUUID());
             prefetchManager.onPlayerLogout(player.getUUID());
         }
     }
 
-    private void onPlayerChangedDimension(PlayerEvent.PlayerChangedDimensionEvent event) {
-        if (event.getEntity() instanceof ServerPlayer player) {
-            authTokenManager.pushAuthToken(player, this);
-        }
+    private void onRegisterCommands(RegisterCommandsEvent event) {
+        FarlightCommand.register(event.getDispatcher());
+    }
+
+    public Collection<WorldContextState> getRegisteredContexts() {
+        return contextsByDimension.values();
     }
 
     public WorldContextState getContext(ResourceKey<Level> dimension) {
@@ -295,15 +288,8 @@ public final class FarlightServerManager {
         return prefetchManager;
     }
 
-    public BlockDeltaTracker getBlockDeltaTracker() {
-        return blockDeltaTracker;
-    }
-
-    /**
-     * Called by {@code ServerLevelMixin} when a block state changes in a loaded dimension.
-     */
-    public void onBlockStateChange(ServerLevel level, BlockPos pos, BlockState oldState, BlockState newState) {
-        blockDeltaTracker.recordChange(level.dimension(), pos, oldState, newState);
+    public ServerTickOptimizer getTickOptimizer() {
+        return tickOptimizer;
     }
 
     /**

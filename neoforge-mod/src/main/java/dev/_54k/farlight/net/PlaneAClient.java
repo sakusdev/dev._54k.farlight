@@ -227,7 +227,7 @@ public final class PlaneAClient implements AutoCloseable {
     private void sendHello() {
         ByteBuf buf = Unpooled.buffer(64);
         try {
-            buf.writeShortLE(ProtocolConstants.PROTOCOL_VERSION);
+            buf.writeIntLE(ProtocolConstants.PROTOCOL_VERSION);
             FrameCodec.writeString(buf, ProtocolConstants.MINECRAFT_VERSION);
             buf.writeByte(ProtocolConstants.COMP_CAP_ALL);
             byte[] payload = toByteArray(buf);
@@ -346,8 +346,9 @@ public final class PlaneAClient implements AutoCloseable {
                 buf.writeIntLE(item.chunkX());
                 buf.writeIntLE(item.chunkZ());
                 int[] biomes = item.biomesOrNull();
-                if (biomes != null && biomes.length == ProtocolConstants.NOISE_ONLY_BIOME_CELLS) {
+                if (biomes != null && biomes.length > 0) {
                     buf.writeByte(1);
+                    buf.writeIntLE(biomes.length);
                     for (int b : biomes) {
                         buf.writeIntLE(b);
                     }

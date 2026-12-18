@@ -515,6 +515,145 @@ impl NoiseChunkEvaluator {
         }
     }
 
+    /// Directly samples a `32 x height_voxels x 32` strided LOD voxel grid in O(1) work per tile
+    /// regardless of `voxel_size` (`2`, `4`, `8`, or `16` for LOD 1..=4).
+    ///
+    /// Layout matches `((vy * 32) + vz) * 32 + vx`. Returns `(height_voxels, blocks)`.
+    pub fn sample_lod_blocks(
+        &self,
+        voxel_size: u32,
+        origin_x: i32,
+        origin_z: i32,
+    ) -> (usize, Vec<u32>) {
+        let vs = voxel_size.max(1) as i32;
+        let half_vs = vs / 2;
+        let height = self.config.height as usize;
+        let min_y = self.config.min_y;
+        let max_y = min_y + self.config.height as i32 - 1;
+        let height_voxels = height.div_ceil(vs as usize).min(512);
+
+        let mut blocks = vec![self.config.air_state; 32 * height_voxels * 32];
+        let mut regs = vec![f64x4::splat(0.0); self.router.program.instructions.len()];
+
+        // 1. Evaluate density directly at 32 x height_voxels x 32 strided centers (4-wide SIMD).
+        for vy in 0..height_voxels {
+            let wy = (min_y + (vy as i32) * vs + half_vs).min(max_y);
+            let ys = [wy; 4];
+            let y_base = vy * 32 * 32;
+            for vz in 0..32usize {
+                let wz = origin_z + (vz as i32) * vs + half_vs;
+                let zs = [wz; 4];
+                let row_base = y_base + vz * 32;
+                let mut vx = 0usize;
+                while vx < 32 {
+                    let xs = [
+                        origin_x + (vx as i32) * vs + half_vs,
+                        origin_x + ((vx + 1) as i32) * vs + half_vs,
+                        origin_x + ((vx + 2) as i32) * vs + half_vs,
+                        origin_x + ((vx + 3) as i32) * vs + half_vs,
+                    ];
+                    self.eval_program_4x(xs, ys, zs, &mut regs);
+                    let densities = regs[self.router.final_density as usize].to_array();
+                    for lane in 0..4 {
+                        let state = if densities[lane] > 0.0 {
+                            self.config.default_block_state
+                        } else if wy < self.config.sea_level {
+                            self.config.default_fluid_state
+                        } else {
+                            self.config.air_state
+                        };
+                        blocks[row_base + vx + lane] = state;
+                    }
+                    vx += 4;
+                }
+            }
+        }
+
+        // 2. Apply surface rules on top exposed solid voxels so distant LODs keep biome coloring.
+        if let Some(rule) = &self.surface_rule {
+            for vz in 0..32usize {
+                let wz = origin_z + (vz as i32) * vs + half_vs;
+                for vx in 0..32usize {
+                    let wx = origin_x + (vx as i32) * vs + half_vs;
+                    let surface_depth =
+                        (self.surface_depth_noise.get_value(wx as f64, 0.0, wz as f64) * 2.75
+                            + 3.0) as i32;
+
+                    // Find highest solid voxel in this column for prelim surface estimate
+                    let mut top_solid_vy: Option<usize> = None;
+                    for vy in (0..height_voxels).rev() {
+                        let b = blocks[(vy * 32 + vz) * 32 + vx];
+                        if b == self.config.default_block_state {
+                            top_solid_vy = Some(vy);
+                            break;
+                        }
+                    }
+                    let Some(top_vy) = top_solid_vy else {
+                        continue;
+                    };
+
+                    let top_wy = (min_y + (top_vy as i32) * vs + half_vs).min(max_y);
+                    let biome_id = if let Some(source) = &self.biome_source {
+                        self.eval_program_4x([wx; 4], [top_wy; 4], [wz; 4], &mut regs);
+                        let target = TargetPoint::from_floats(
+                            regs[self.router.temperature as usize].to_array()[0] as f32,
+                            regs[self.router.vegetation as usize].to_array()[0] as f32,
+                            regs[self.router.continents as usize].to_array()[0] as f32,
+                            regs[self.router.erosion as usize].to_array()[0] as f32,
+                            regs[self.router.depth as usize].to_array()[0] as f32,
+                            regs[self.router.ridges as usize].to_array()[0] as f32,
+                        );
+                        source.sample(wx.div_euclid(4), top_wy.div_euclid(4), wz.div_euclid(4), &target)
+                    } else {
+                        0
+                    };
+
+                    // Evaluate surface rule for top 4 solid voxels of the column (visible LOD crust)
+                    let mut stone_depth_above = 0i32;
+                    let mut water_height = i32::MIN;
+                    for vy in (0..height_voxels).rev() {
+                        let idx = (vy * 32 + vz) * 32 + vx;
+                        let b = blocks[idx];
+                        let wy = (min_y + (vy as i32) * vs + half_vs).min(max_y);
+                        if b == self.config.air_state {
+                            stone_depth_above = 0;
+                            water_height = i32::MIN;
+                        } else if b == self.config.default_fluid_state {
+                            if water_height == i32::MIN {
+                                water_height = wy + vs;
+                            }
+                            stone_depth_above = 0;
+                        } else if b == self.config.default_block_state {
+                            stone_depth_above += 1;
+                            if stone_depth_above > 4 {
+                                continue;
+                            }
+                            let ctx = SurfaceEvalCtx {
+                                x: wx,
+                                y: wy,
+                                z: wz,
+                                min_y,
+                                height: self.config.height,
+                                biome_id,
+                                surface_depth,
+                                stone_depth_above,
+                                stone_depth_below: 1,
+                                water_height,
+                                preliminary_surface: top_wy,
+                                steep: false,
+                            };
+                            if let Some(replacement) = self.eval_surface_rule(rule, &ctx) {
+                                blocks[idx] = replacement;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (height_voxels, blocks)
+    }
+
     fn compute_biomes(
         &self,
         chunk_x: i32,

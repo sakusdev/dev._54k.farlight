@@ -26,35 +26,37 @@ public record SectionPayload(
     public static SectionPayload read(ByteBuf buf, boolean biomeIncluded) {
         short sectionY = buf.readShortLE();
         boolean isEmpty = buf.readUnsignedByte() != 0;
-        if (isEmpty) {
-            return emptySection(sectionY);
-        }
-
         int nonEmptyBlockCount = buf.readUnsignedShortLE();
-        int blockPaletteLen = buf.readUnsignedShortLE();
-        int[] blockPalette = new int[blockPaletteLen];
-        for (int i = 0; i < blockPaletteLen; i++) {
-            blockPalette[i] = buf.readIntLE();
-        }
 
-        int bitsPerEntry = buf.readUnsignedByte();
-        int blockStorageLen = buf.readUnsignedShortLE();
-        long[] blockStorage = new long[blockStorageLen];
-        for (int i = 0; i < blockStorageLen; i++) {
-            blockStorage[i] = buf.readLongLE();
+        int[] blockPalette = EMPTY_INTS;
+        int bitsPerEntry = 0;
+        long[] blockStorage = EMPTY_LONGS;
+        if (!isEmpty) {
+            int blockPaletteLen = buf.readIntLE();
+            blockPalette = new int[blockPaletteLen];
+            for (int i = 0; i < blockPaletteLen; i++) {
+                blockPalette[i] = buf.readIntLE();
+            }
+
+            bitsPerEntry = buf.readUnsignedByte();
+            int blockStorageLen = buf.readIntLE();
+            blockStorage = new long[blockStorageLen];
+            for (int i = 0; i < blockStorageLen; i++) {
+                blockStorage[i] = buf.readLongLE();
+            }
         }
 
         int[] biomePalette = EMPTY_INTS;
         int biomeBitsPerEntry = 0;
         long[] biomeStorage = EMPTY_LONGS;
         if (biomeIncluded) {
-            int biomePaletteLen = buf.readUnsignedShortLE();
+            int biomePaletteLen = buf.readIntLE();
             biomePalette = new int[biomePaletteLen];
             for (int i = 0; i < biomePaletteLen; i++) {
                 biomePalette[i] = buf.readIntLE();
             }
             biomeBitsPerEntry = buf.readUnsignedByte();
-            int biomeStorageLen = buf.readUnsignedShortLE();
+            int biomeStorageLen = buf.readIntLE();
             biomeStorage = new long[biomeStorageLen];
             for (int i = 0; i < biomeStorageLen; i++) {
                 biomeStorage[i] = buf.readLongLE();
@@ -63,7 +65,7 @@ public record SectionPayload(
 
         return new SectionPayload(
                 sectionY,
-                false,
+                isEmpty,
                 nonEmptyBlockCount,
                 blockPalette,
                 bitsPerEntry,
@@ -77,28 +79,26 @@ public record SectionPayload(
     public void write(ByteBuf buf, boolean biomeIncluded) {
         buf.writeShortLE(sectionY);
         buf.writeByte(empty ? 1 : 0);
-        if (empty) {
-            return;
-        }
-
         buf.writeShortLE(nonEmptyBlockCount);
-        buf.writeShortLE(blockPalette.length);
-        for (int id : blockPalette) {
-            buf.writeIntLE(id);
-        }
-        buf.writeByte(bitsPerEntry);
-        buf.writeShortLE(blockStorage.length);
-        for (long word : blockStorage) {
-            buf.writeLongLE(word);
+        if (!empty) {
+            buf.writeIntLE(blockPalette.length);
+            for (int id : blockPalette) {
+                buf.writeIntLE(id);
+            }
+            buf.writeByte(bitsPerEntry);
+            buf.writeIntLE(blockStorage.length);
+            for (long word : blockStorage) {
+                buf.writeLongLE(word);
+            }
         }
 
         if (biomeIncluded) {
-            buf.writeShortLE(biomePalette.length);
+            buf.writeIntLE(biomePalette.length);
             for (int id : biomePalette) {
                 buf.writeIntLE(id);
             }
             buf.writeByte(biomeBitsPerEntry);
-            buf.writeShortLE(biomeStorage.length);
+            buf.writeIntLE(biomeStorage.length);
             for (long word : biomeStorage) {
                 buf.writeLongLE(word);
             }

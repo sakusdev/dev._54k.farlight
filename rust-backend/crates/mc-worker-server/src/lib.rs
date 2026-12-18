@@ -27,7 +27,7 @@ use mc_chunk::packer::PaletteBlockClassifier;
 use mc_chunk::ChunkPacker;
 use mc_lod::{
     downsample_chunks, greedy_mesh_grid, BlockMaterialInfo, DenseChunkBlocks, LodLevel,
-    LodTileKey, PaletteLookup,
+    LodTileKey, PaletteLookup, VoxelCell, VoxelGrid, TILE_SIZE_XZ,
 };
 use mc_proto::ir::{BLOCK_FLAG_AIR, BLOCK_FLAG_FLUID, BLOCK_FLAG_TRANSPARENT};
 use mc_proto::{
@@ -494,30 +494,107 @@ impl WorkerState {
             .chunk_bounds()
             .ok_or_else(|| "invalid tile bounds".to_string())?;
 
-        // Generate covering chunks via production SIMD evaluator and overlay persisted deltas.
-        let mut dense_chunks = Vec::with_capacity(
-            (cx_range.end - cx_range.start) as usize * (cz_range.end - cz_range.start) as usize,
-        );
-        for cz in cz_range {
-            for cx in cx_range.clone() {
-                let mut chunk = world.generate_chunk_dense(cx, cz, None);
-                if let Ok(deltas) = self.storage.get_chunk_deltas_sync(world_ctx_id, cx, cz) {
-                    apply_stored_deltas_to_chunk(&mut chunk, &deltas);
+        // For LOD 0 (2x2 chunks = 4 chunks), generate full-resolution chunks and downsample.
+        // For LOD 1..=4 (16..=1024 chunks per tile), directly sample the 32xHx32 strided grid
+        // in O(1) work and memory per tile so 64-128+ chunk distances stay fast on 4-core/8GB hosts.
+        let grid = if lod_level == 0 {
+            let mut dense_chunks = Vec::with_capacity(
+                (cx_range.end - cx_range.start) as usize * (cz_range.end - cz_range.start) as usize,
+            );
+            for cz in cz_range {
+                for cx in cx_range.clone() {
+                    let mut chunk = world.generate_chunk_dense(cx, cz, None);
+                    if let Ok(deltas) = self.storage.get_chunk_deltas_sync(world_ctx_id, cx, cz) {
+                        apply_stored_deltas_to_chunk(&mut chunk, &deltas);
+                    }
+                    dense_chunks.push(chunk);
                 }
-                dense_chunks.push(chunk);
             }
-        }
+            let refs: Vec<&DenseChunkBlocks> = dense_chunks.iter().collect();
+            downsample_chunks(
+                lod,
+                tile_x,
+                tile_z,
+                world.min_y,
+                world.height,
+                &refs,
+                &world.palette_lookup,
+            )
+        } else {
+            let vs = lod.voxel_size() as u32;
+            let span = lod.tile_blocks();
+            let origin_x = tile_x * span;
+            let origin_z = tile_z * span;
 
-        let refs: Vec<&DenseChunkBlocks> = dense_chunks.iter().collect();
-        let grid = downsample_chunks(
-            lod,
-            tile_x,
-            tile_z,
-            world.min_y,
-            world.height,
-            &refs,
-            &world.palette_lookup,
-        );
+            let (height_voxels, sampled_blocks) = if let Some(eval) = &world.evaluator {
+                eval.sample_lod_blocks(vs, origin_x, origin_z)
+            } else {
+                sample_fallback_lod_blocks(&world, vs, origin_x, origin_z)
+            };
+
+            let mut grid = VoxelGrid::new(lod, world.min_y, world.height);
+            let grid_h = height_voxels.min(grid.height_voxels);
+            for vy in 0..grid_h {
+                let y_base = vy * TILE_SIZE_XZ * TILE_SIZE_XZ;
+                for vz in 0..TILE_SIZE_XZ {
+                    let row_base = y_base + vz * TILE_SIZE_XZ;
+                    for vx in 0..TILE_SIZE_XZ {
+                        let state_id = sampled_blocks[row_base + vx];
+                        let info = world.palette_lookup.get(state_id);
+                        if !info.is_air {
+                            grid.set(
+                                vx,
+                                vy,
+                                vz,
+                                VoxelCell {
+                                    state: state_id.min(u16::MAX as u32) as u16,
+                                    sky_light: 15,
+                                    block_light: 0,
+                                    flags: info.to_base_flags(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Overlay any persisted block deltas within this tile's chunk bounds.
+            let vs_i = vs as i32;
+            for cz in cz_range {
+                for cx in cx_range.clone() {
+                    if let Ok(deltas) = self.storage.get_chunk_deltas_sync(world_ctx_id, cx, cz) {
+                        for d in &deltas {
+                            let rel_x = d.x - origin_x;
+                            let rel_z = d.z - origin_z;
+                            let rel_y = d.y - world.min_y;
+                            if rel_x < 0 || rel_x >= span || rel_z < 0 || rel_z >= span || rel_y < 0
+                            {
+                                continue;
+                            }
+                            let vx = (rel_x / vs_i) as usize;
+                            let vz = (rel_z / vs_i) as usize;
+                            let vy = (rel_y / vs_i) as usize;
+                            if vx < TILE_SIZE_XZ && vz < TILE_SIZE_XZ && vy < height_voxels {
+                                let info = world.palette_lookup.get(d.block_state_id);
+                                let cell = if info.is_air {
+                                    VoxelCell::AIR
+                                } else {
+                                    VoxelCell {
+                                        state: d.block_state_id.min(u16::MAX as u32) as u16,
+                                        sky_light: 15,
+                                        block_light: 0,
+                                        flags: info.to_base_flags(),
+                                    }
+                                };
+                                grid.set(vx, vy, vz, cell);
+                            }
+                        }
+                    }
+                }
+            }
+
+            grid
+        };
         let quads = greedy_mesh_grid(&grid);
 
         let prev_rev = self
@@ -540,6 +617,55 @@ impl WorkerState {
 
         Ok((new_rev, quads))
     }
+}
+
+fn sample_fallback_lod_blocks(
+    world: &WorldContextState,
+    voxel_size: u32,
+    origin_x: i32,
+    origin_z: i32,
+) -> (usize, Vec<u32>) {
+    let vs = voxel_size.max(1) as i32;
+    let half_vs = vs / 2;
+    let height_voxels = (world.height as usize).div_ceil(vs as usize).min(512);
+    let mut blocks = vec![0u32; TILE_SIZE_XZ * height_voxels * TILE_SIZE_XZ];
+    let stone = if world.default_block_state == 0 {
+        1
+    } else {
+        world.default_block_state
+    };
+    let fluid = world.default_fluid_state;
+    let max_y = world.min_y + world.height;
+    let seed_f = (world.seed & 0xFFFF) as f64 * 0.001;
+
+    for vz in 0..TILE_SIZE_XZ {
+        let wz = (origin_z + (vz as i32) * vs + half_vs) as f64;
+        for vx in 0..TILE_SIZE_XZ {
+            let wx = (origin_x + (vx as i32) * vs + half_vs) as f64;
+            let h1 = ((wx * 0.015 + seed_f).sin() * (wz * 0.015 - seed_f).cos()) * 24.0;
+            let h2 = ((wx * 0.05 - wz * 0.04 + seed_f).sin()) * 8.0;
+            let surface_y = (world.sea_level as f64 + 6.0 + h1 + h2)
+                .round()
+                .clamp((world.min_y + 1) as f64, (max_y - 2) as f64)
+                as i32;
+
+            for vy in 0..height_voxels {
+                let wy = world.min_y + (vy as i32) * vs + half_vs;
+                let state = if wy <= surface_y {
+                    stone
+                } else if fluid != 0 && wy <= world.sea_level {
+                    fluid
+                } else {
+                    0
+                };
+                if state != 0 {
+                    blocks[(vy * TILE_SIZE_XZ + vz) * TILE_SIZE_XZ + vx] = state;
+                }
+            }
+        }
+    }
+
+    (height_voxels, blocks)
 }
 
 fn apply_stored_deltas_to_chunk(chunk: &mut DenseChunkBlocks, deltas: &[StoredBlockDelta]) {
@@ -762,5 +888,43 @@ mod tests {
 
         assert_eq!(ack.mode, WorldContextMode::Unsupported);
         assert_eq!(ack.world_ctx_id, 0);
+    }
+
+    #[test]
+    fn test_strided_lod2_and_lod3_tiles_build_fast() {
+        let state = make_test_state("strided_lod");
+        let ack = state.register_world_context(RegisterWorldContext {
+            dimension_id: "minecraft:overworld".to_string(),
+            seed: 42,
+            min_y: -64,
+            height: 384,
+            cell_width: 4,
+            cell_height: 8,
+            sea_level: 63,
+            aquifers_enabled: true,
+            use_legacy_random: false,
+            default_block_state: 1,
+            default_fluid_state: 9,
+            density_router_ir: encode_minimal_router_ir(),
+            biome_source_ir: encode_minimal_biome_source_ir(),
+            surface_rules_ir: encode_minimal_surface_rule_ir(),
+            block_palette: sample_block_palette(),
+            biome_palette: vec![BiomePaletteEntry {
+                biome_id: 1,
+                name: "minecraft:plains".to_string(),
+            }],
+        });
+
+        let (rev2, quads2) = state
+            .build_and_store_lod_tile_sync(ack.world_ctx_id, 2, 1, -1)
+            .expect("build LOD 2 tile (8x8 = 64 chunks)");
+        assert_eq!(rev2, 1);
+        assert!(!quads2.is_empty());
+
+        let (rev3, quads3) = state
+            .build_and_store_lod_tile_sync(ack.world_ctx_id, 3, 0, 1)
+            .expect("build LOD 3 tile (16x16 = 256 chunks)");
+        assert_eq!(rev3, 1);
+        assert!(!quads3.is_empty());
     }
 }

@@ -38,13 +38,13 @@ public record ChunkPayload(
             sections.add(SectionPayload.read(buf, biomeIncluded));
         }
 
-        int hmSurfaceLen = buf.readUnsignedShortLE();
+        int hmSurfaceLen = buf.readIntLE();
         long[] hmSurface = new long[hmSurfaceLen];
         for (int i = 0; i < hmSurfaceLen; i++) {
             hmSurface[i] = buf.readLongLE();
         }
 
-        int hmOceanLen = buf.readUnsignedShortLE();
+        int hmOceanLen = buf.readIntLE();
         long[] hmOcean = new long[hmOceanLen];
         for (int i = 0; i < hmOceanLen; i++) {
             hmOcean[i] = buf.readLongLE();
@@ -75,12 +75,12 @@ public record ChunkPayload(
             section.write(buf, biomeIncluded);
         }
 
-        buf.writeShortLE(heightmapWorldSurfaceWg.length);
+        buf.writeIntLE(heightmapWorldSurfaceWg.length);
         for (long word : heightmapWorldSurfaceWg) {
             buf.writeLongLE(word);
         }
 
-        buf.writeShortLE(heightmapOceanFloorWg.length);
+        buf.writeIntLE(heightmapOceanFloorWg.length);
         for (long word : heightmapOceanFloorWg) {
             buf.writeLongLE(word);
         }

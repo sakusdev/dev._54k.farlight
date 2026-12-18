@@ -1,6 +1,5 @@
 package dev._54k.farlight.proto;
 
-import com.github.luben.zstd.Zstd;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
@@ -96,7 +95,7 @@ public final class FrameCodec {
             if ((flags & ProtocolConstants.FLAG_LZ4) != 0) {
                 wirePayload = compressLz4(wirePayload);
             } else if ((flags & ProtocolConstants.FLAG_ZSTD) != 0) {
-                wirePayload = compressZstd(wirePayload);
+                throw new CorruptedFrameException("Zstd compression is disabled in server-only Plane A mode");
             }
 
             out.writeIntLE(wirePayload.length);
@@ -138,23 +137,6 @@ public final class FrameCodec {
         return out;
     }
 
-    public static byte[] compressZstd(byte[] uncompressed) {
-        return Zstd.compress(uncompressed, 3);
-    }
-
-    public static byte[] decompressZstd(byte[] compressed) {
-        long decompressedSize = Zstd.getFrameContentSize(compressed);
-        if (decompressedSize < 0 || decompressedSize > ProtocolConstants.MAX_FRAME_PAYLOAD_BYTES) {
-            throw new CorruptedFrameException("Invalid Zstd frame content size: " + decompressedSize);
-        }
-        byte[] out = new byte[(int) decompressedSize];
-        long actual = Zstd.decompress(out, compressed);
-        if (Zstd.isError(actual)) {
-            throw new CorruptedFrameException("Zstd decompression failed: " + Zstd.getErrorName(actual));
-        }
-        return out;
-    }
-
     public static byte[] decompressPayload(byte[] wirePayload, byte flags) {
         boolean isLz4 = (flags & ProtocolConstants.FLAG_LZ4) != 0;
         boolean isZstd = (flags & ProtocolConstants.FLAG_ZSTD) != 0;
@@ -165,7 +147,7 @@ public final class FrameCodec {
             return decompressLz4(wirePayload);
         }
         if (isZstd) {
-            return decompressZstd(wirePayload);
+            throw new CorruptedFrameException("Zstd compression is disabled in server-only Plane A mode");
         }
         return wirePayload;
     }

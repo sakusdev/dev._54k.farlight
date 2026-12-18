@@ -1,9 +1,9 @@
 # Farlight Phase 1 Rust Worker Server Configuration
 
 [runtime]
-# Dedicated Tokio async I/O worker threads (recommended: 2-4)
-io_worker_threads = 2
-# Dedicated Rayon compute pool threads (0 = auto: remaining logical CPU cores)
+# Dedicated Tokio async I/O worker threads (0 = auto: 1 on <=4-core PCs, 2 on 6+ cores)
+io_worker_threads = 0
+# Dedicated Rayon compute pool threads (0 = auto: reserves headroom for MC on <=4-core PCs)
 compute_threads = 0
 
 [plane_a]
@@ -15,7 +15,9 @@ tcp_bind = "127.0.0.1:25580"
 max_frame_bytes = 16777216
 
 [plane_b]
-# UDP bind address for QUIC client LOD streaming
+# Disabled by default in server-only mode (no client LOD streaming)
+enabled = false
+# UDP bind address for QUIC client LOD streaming (used only when enabled = true)
 quic_bind = "0.0.0.0:25581"
 # Optional TLS certificate & key PEM files. If omitted, a self-signed dev cert is generated via rcgen.
 # cert_pem_path = "/etc/farlight/cert.pem"

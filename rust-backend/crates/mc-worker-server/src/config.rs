@@ -41,12 +41,26 @@ impl WorkerConfig {
         }
     }
 
-    /// Resolves Tokio I/O worker count (clamped to `2..=4` when using auto/default policy, min 1).
+    /// Resolves Tokio I/O worker count.
+    /// When set to `0` (auto), uses `1` on <= 4-core hosts (leaving headroom for Minecraft)
+    /// and `2` on larger hosts.
     pub fn resolved_io_threads(&self) -> usize {
-        self.runtime.io_worker_threads.clamp(1, 16)
+        if self.runtime.io_worker_threads > 0 {
+            return self.runtime.io_worker_threads.clamp(1, 16);
+        }
+        let total = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        if total <= 4 {
+            1
+        } else {
+            2
+        }
     }
 
-    /// Resolves Rayon compute thread count (remaining logical cores when set to `0`).
+    /// Resolves Rayon compute thread count (`0` = auto).
+    /// On <= 4-core hosts, reserves at least 1 core for Minecraft client/server threads
+    /// alongside Tokio I/O so 64-128 chunk LOD streaming stays smooth without tick spikes.
     pub fn resolved_compute_threads(&self) -> usize {
         if self.runtime.compute_threads > 0 {
             return self.runtime.compute_threads;
@@ -54,7 +68,12 @@ impl WorkerConfig {
         let total = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        total.saturating_sub(self.resolved_io_threads()).max(1)
+        let io = self.resolved_io_threads();
+        if total <= 4 {
+            total.saturating_sub(io + 1).max(1)
+        } else {
+            total.saturating_sub(io).max(1)
+        }
     }
 }
 
@@ -70,7 +89,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            io_worker_threads: 2,
+            io_worker_threads: 0,
             compute_threads: 0,
         }
     }
@@ -100,6 +119,8 @@ impl Default for PlaneAConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaneBConfig {
+    /// Enable Plane B QUIC LOD streaming server (disabled by default for server-only mode).
+    pub enabled: bool,
     /// UDP bind address for QUIC LOD streaming server.
     pub quic_bind: SocketAddr,
     /// Optional PEM certificate chain path (falls back to self-signed dev cert via `rcgen`).
@@ -115,6 +136,7 @@ pub struct PlaneBConfig {
 impl Default for PlaneBConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
             quic_bind: "0.0.0.0:25581".parse().unwrap(),
             cert_pem_path: None,
             key_pem_path: None,

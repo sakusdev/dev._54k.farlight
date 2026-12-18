@@ -35,17 +35,18 @@ public final class PrefetchManager {
     private static final int TICK_INTERVAL = 5;
     private static final double MIN_SPEED_BLOCKS_PER_SEC = 4.0;
     private static final int CONE_HALF_WIDTH_CHUNKS = 2;
+    private static final int MAX_PREFETCH_BATCH_PER_TICK = 16;
 
     public record PrefetchKey(int worldCtxId, long chunkPosLong) {
     }
 
     private final Cache<PrefetchKey, ChunkPayload> cache = Caffeine.newBuilder()
-            .maximumSize(2048)
-            .expireAfterWrite(Duration.ofSeconds(45))
+            .maximumSize(512)
+            .expireAfterWrite(Duration.ofSeconds(30))
             .build();
 
     private final Cache<PrefetchKey, Boolean> recentlySubmitted = Caffeine.newBuilder()
-            .maximumSize(4096)
+            .maximumSize(2048)
             .expireAfterWrite(Duration.ofSeconds(15))
             .build();
 
@@ -119,9 +120,10 @@ public final class PrefetchManager {
             ChunkMap chunkMap = level.getChunkSource().chunkMap;
 
             Set<Long> seen = new HashSet<>();
-            List<PlaneAClient.ChunkGenItem> batch = new ArrayList<>(ProtocolConstants.MAX_CHUNK_BATCH_SIZE);
+            int maxBatch = Math.min(MAX_PREFETCH_BATCH_PER_TICK, ProtocolConstants.MAX_CHUNK_BATCH_SIZE);
+            List<PlaneAClient.ChunkGenItem> batch = new ArrayList<>(maxBatch);
 
-            for (int d = startDistChunks; d <= endDistChunks && batch.size() < ProtocolConstants.MAX_CHUNK_BATCH_SIZE; d++) {
+            for (int d = startDistChunks; d <= endDistChunks && batch.size() < maxBatch; d++) {
                 for (int w = -CONE_HALF_WIDTH_CHUNKS; w <= CONE_HALF_WIDTH_CHUNKS; w++) {
                     int cx = baseChunkX + (int) Math.round(dirX * d + perpX * w);
                     int cz = baseChunkZ + (int) Math.round(dirZ * d + perpZ * w);
@@ -145,7 +147,7 @@ public final class PrefetchManager {
 
                     recentlySubmitted.put(key, Boolean.TRUE);
                     batch.add(new PlaneAClient.ChunkGenItem(cx, cz, null));
-                    if (batch.size() >= ProtocolConstants.MAX_CHUNK_BATCH_SIZE) {
+                    if (batch.size() >= maxBatch) {
                         break;
                     }
                 }

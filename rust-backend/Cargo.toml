@@ -74,6 +74,7 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 debug = false
+strip = true
 
 [profile.dev]
 opt-level = 1

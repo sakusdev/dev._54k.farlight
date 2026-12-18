@@ -85,8 +85,8 @@ fn main() -> anyhow::Result<()> {
             }));
         }
 
-        // Plane B: QUIC
-        {
+        // Plane B: QUIC (optional; disabled by default in server-only mode)
+        if config.plane_b.enabled {
             let st = Arc::clone(&state);
             let rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
@@ -94,6 +94,8 @@ fn main() -> anyhow::Result<()> {
                     error!(error = %e, "Plane B QUIC server exited with error");
                 }
             }));
+        } else {
+            info!("Plane B QUIC LOD server disabled (server-only Plane A mode)");
         }
 
         // Prometheus metrics HTTP server

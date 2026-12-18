@@ -77,40 +77,10 @@ configurations {
 }
 
 dependencies {
-    // Netty QUIC codec (Plane B) + BoringSSL native classifiers
-    // Exclude transitive io.netty:* so Minecraft 1.21.1's strictly pinned Netty 4.1.97.Final is used
-    implementation("io.netty.incubator:netty-incubator-codec-classes-quic:${netty_quic_version}") {
-        exclude group: 'io.netty'
-    }
-    jarJar("io.netty.incubator:netty-incubator-codec-classes-quic:${netty_quic_version}") {
-        exclude group: 'io.netty'
-    }
-    additionalRuntimeClasspath("io.netty.incubator:netty-incubator-codec-classes-quic:${netty_quic_version}") {
-        exclude group: 'io.netty'
-    }
-
-    def quicClassifiers = [
-            'linux-x86_64',
-            'linux-aarch_64',
-            'windows-x86_64',
-            'osx-x86_64',
-            'osx-aarch_64'
-    ]
-    quicClassifiers.each { classifier ->
-        def dep = "io.netty.incubator:netty-incubator-codec-native-quic:${netty_quic_version}:${classifier}"
-        implementation(dep) { exclude group: 'io.netty' }
-        jarJar(dep) { exclude group: 'io.netty' }
-        additionalRuntimeClasspath(dep) { exclude group: 'io.netty' }
-    }
-
-    // Compression (LZ4 + Zstd)
+    // Compression (LZ4 for Plane A chunk batch transport)
     implementation "org.lz4:lz4-java:${lz4_version}"
     jarJar("org.lz4:lz4-java:${lz4_version}")
     additionalRuntimeClasspath "org.lz4:lz4-java:${lz4_version}"
-
-    implementation "com.github.luben:zstd-jni:${zstd_version}"
-    jarJar("com.github.luben:zstd-jni:${zstd_version}")
-    additionalRuntimeClasspath "com.github.luben:zstd-jni:${zstd_version}"
 
     // Bounded prefetch cache
     implementation "com.github.ben-manes.caffeine:caffeine:${caffeine_version}"
@@ -142,6 +112,22 @@ tasks.withType(ProcessResources).configureEach {
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
     options.release = 21
+}
+
+// Bundle the compiled Rust farlight-worker binary inside the mod JAR for zero-setup auto-launch
+def osNameProp = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+def osArchProp = System.getProperty('os.arch').toLowerCase(Locale.ROOT)
+def nativeOs = osNameProp.contains('linux') ? 'linux' : (osNameProp.contains('win') ? 'windows' : 'macos')
+def nativeArch = (osArchProp == 'amd64' || osArchProp == 'x86_64') ? 'x86_64' : ((osArchProp == 'aarch64' || osArchProp == 'arm64') ? 'aarch64' : osArchProp)
+def nativeBinName = nativeOs == 'windows' ? 'farlight-worker.exe' : 'farlight-worker'
+def rustWorkerBin = file("../rust-backend/target/release/${nativeBinName}")
+
+tasks.named('jar', Jar).configure {
+    if (rustWorkerBin.exists()) {
+        from(rustWorkerBin) {
+            into "META-INF/farlight-native/${nativeOs}-${nativeArch}"
+        }
+    }
 }
 
 idea {

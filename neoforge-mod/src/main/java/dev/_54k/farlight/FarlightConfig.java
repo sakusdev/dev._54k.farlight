@@ -4,23 +4,17 @@ import net.neoforged.neoforge.common.ModConfigSpec;
 import org.apache.commons.lang3.tuple.Pair;
 
 /**
- * NeoForge configuration specifications for Farlight server offload and client LOD rendering.
+ * NeoForge server-side configuration specification for Farlight Plane A worldgen offload
+ * and 64-128 chunk adaptive simulation throttling.
  */
 public final class FarlightConfig {
     public static final ServerConfig SERVER;
     public static final ModConfigSpec SERVER_SPEC;
 
-    public static final ClientConfig CLIENT;
-    public static final ModConfigSpec CLIENT_SPEC;
-
     static {
         Pair<ServerConfig, ModConfigSpec> serverPair = new ModConfigSpec.Builder().configure(ServerConfig::new);
         SERVER = serverPair.getLeft();
         SERVER_SPEC = serverPair.getRight();
-
-        Pair<ClientConfig, ModConfigSpec> clientPair = new ModConfigSpec.Builder().configure(ClientConfig::new);
-        CLIENT = clientPair.getLeft();
-        CLIENT_SPEC = clientPair.getRight();
     }
 
     private FarlightConfig() {
@@ -32,6 +26,8 @@ public final class FarlightConfig {
     }
 
     public static final class ServerConfig {
+        public final ModConfigSpec.BooleanValue backendEnabled;
+        public final ModConfigSpec.BooleanValue embeddedWorkerEnabled;
         public final ModConfigSpec.EnumValue<BackendTransport> backendTransport;
         public final ModConfigSpec.ConfigValue<String> backendHost;
         public final ModConfigSpec.IntValue backendPort;
@@ -40,30 +36,43 @@ public final class FarlightConfig {
         public final ModConfigSpec.IntValue immediateTimeoutMs;
         public final ModConfigSpec.BooleanValue prefetchEnabled;
         public final ModConfigSpec.DoubleValue prefetchHorizonSeconds;
-        public final ModConfigSpec.IntValue blockDeltaFlushMs;
-        public final ModConfigSpec.ConfigValue<String> quicPublicEndpoint;
-        public final ModConfigSpec.IntValue tokenTtlSeconds;
+
+        // 64-128 chunk simulation scaling
+        public final ModConfigSpec.BooleanValue adaptiveSimulationEnabled;
+        public final ModConfigSpec.IntValue fullTickChunkRadius;
+        public final ModConfigSpec.IntValue midTickChunkRadius;
+        public final ModConfigSpec.IntValue midChunkTickInterval;
+        public final ModConfigSpec.IntValue farChunkTickInterval;
+        public final ModConfigSpec.IntValue entityFullTickRadius;
+        public final ModConfigSpec.IntValue entityFarTickInterval;
+        public final ModConfigSpec.DoubleValue targetMspt;
 
         ServerConfig(ModConfigSpec.Builder builder) {
             builder.push("backend");
+            backendEnabled = builder
+                    .comment("Enable Plane A external Rust worker offload for chunk noise generation.")
+                    .define("backendEnabled", true);
+            embeddedWorkerEnabled = builder
+                    .comment("Automatically extract and launch the bundled farlight-worker binary from the mod JAR on server start.")
+                    .define("embeddedWorkerEnabled", true);
             backendTransport = builder
                     .comment("Transport used for Plane A (MC Server <-> Rust backend): TCP or UDS (Unix Domain Socket).")
-                    .defineEnum("backendTransport", BackendTransport.TCP);
+                    .defineEnum("backendTransport", BackendTransport.UDS);
             backendHost = builder
                     .comment("Hostname or IP of the Rust worker backend when backendTransport is TCP.")
                     .define("backendHost", "127.0.0.1");
             backendPort = builder
                     .comment("TCP port of the Rust worker backend for Plane A.")
-                    .defineInRange("backendPort", 25600, 1, 65535);
+                    .defineInRange("backendPort", 25580, 1, 65535);
             backendUdsPath = builder
-                    .comment("Unix Domain Socket path when backendTransport is UDS.")
-                    .define("backendUdsPath", "/run/farlight/plane-a.sock");
+                    .comment("Unix Domain Socket path when backendTransport is UDS (lowest latency on Linux).")
+                    .define("backendUdsPath", "/tmp/farlight-worker.sock");
             inFlightLimit = builder
                     .comment("Maximum number of in-flight chunk requests before dropping new Prefetch batches.")
-                    .defineInRange("inFlightLimit", 64, 4, 4096);
+                    .defineInRange("inFlightLimit", 24, 4, 4096);
             immediateTimeoutMs = builder
                     .comment("Timeout in milliseconds for Immediate chunk generation before falling back to vanilla.")
-                    .defineInRange("immediateTimeoutMs", 1500, 100, 30000);
+                    .defineInRange("immediateTimeoutMs", 1200, 100, 30000);
             builder.pop();
 
             builder.push("prefetch");
@@ -75,40 +84,31 @@ public final class FarlightConfig {
                     .defineInRange("prefetchHorizonSeconds", 4.0, 1.0, 15.0);
             builder.pop();
 
-            builder.push("sync");
-            blockDeltaFlushMs = builder
-                    .comment("Flush interval in milliseconds for BlockDeltaBatch updates to the Rust LOD cache.")
-                    .defineInRange("blockDeltaFlushMs", 500, 50, 10000);
-            quicPublicEndpoint = builder
-                    .comment("Public host:port endpoint of the Rust QUIC LOD server sent to clients in auth tokens.")
-                    .define("quicPublicEndpoint", "127.0.0.1:25601");
-            tokenTtlSeconds = builder
-                    .comment("Lifetime in seconds of HMAC-SHA256 client Plane B auth tokens (default 900s = 15 min).")
-                    .defineInRange("tokenTtlSeconds", 900, 60, 86400);
-            builder.pop();
-        }
-    }
-
-    public static final class ClientConfig {
-        public final ModConfigSpec.BooleanValue lodEnabled;
-        public final ModConfigSpec.IntValue lodMaxDistanceChunks;
-        public final ModConfigSpec.IntValue ssboInitialMb;
-        public final ModConfigSpec.BooleanValue quicVerifyTls;
-
-        ClientConfig(ModConfigSpec.Builder builder) {
-            builder.push("lod");
-            lodEnabled = builder
-                    .comment("Enable Farlight server-streamed distant LOD rendering.")
-                    .define("lodEnabled", true);
-            lodMaxDistanceChunks = builder
-                    .comment("Maximum distant LOD render distance in chunks.")
-                    .defineInRange("lodMaxDistanceChunks", 256, 16, 1024);
-            ssboInitialMb = builder
-                    .comment("Initial GPU SSBO slab size in MiB for PackedLodQuad storage.")
-                    .defineInRange("ssboInitialMb", 128, 16, 2048);
-            quicVerifyTls = builder
-                    .comment("Verify TLS certificate of the Plane B QUIC LOD server (disable only for local self-signed dev certs).")
-                    .define("quicVerifyTls", true);
+            builder.push("simulation");
+            adaptiveSimulationEnabled = builder
+                    .comment("Enable distance-tiered chunk & entity tick throttling for 64-128 chunk simulation distance.")
+                    .define("adaptiveSimulationEnabled", true);
+            fullTickChunkRadius = builder
+                    .comment("Chunks within this Chebyshev radius of any player tick every tick (100% vanilla).")
+                    .defineInRange("fullTickChunkRadius", 10, 4, 64);
+            midTickChunkRadius = builder
+                    .comment("Outer radius of the mid-tier chunk tick ring; chunks beyond this use farChunkTickInterval.")
+                    .defineInRange("midTickChunkRadius", 20, 8, 128);
+            midChunkTickInterval = builder
+                    .comment("Tick interval for chunks in the mid ring (staggered evenly across ticks).")
+                    .defineInRange("midChunkTickInterval", 3, 1, 32);
+            farChunkTickInterval = builder
+                    .comment("Tick interval for distant chunks (20..32+ chunks, staggered evenly across ticks).")
+                    .defineInRange("farChunkTickInterval", 8, 1, 64);
+            entityFullTickRadius = builder
+                    .comment("Non-critical entities within this chunk radius of any player tick every tick.")
+                    .defineInRange("entityFullTickRadius", 10, 4, 64);
+            entityFarTickInterval = builder
+                    .comment("Tick interval for distant non-critical mobs/animals/items beyond entityFullTickRadius (bosses/players/projectiles always tick at 100%).")
+                    .defineInRange("entityFarTickInterval", 4, 1, 32);
+            targetMspt = builder
+                    .comment("Target server MSPT budget (36ms leaves 14ms headroom for locked 20.0 TPS).")
+                    .defineInRange("targetMspt", 36.0, 15.0, 50.0);
             builder.pop();
         }
     }
