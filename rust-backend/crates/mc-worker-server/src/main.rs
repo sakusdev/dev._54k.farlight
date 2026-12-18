@@ -98,14 +98,14 @@ fn main() -> anyhow::Result<()> {
             info!("Plane B QUIC LOD server disabled (server-only Plane A mode)");
         }
 
-        // Prometheus metrics HTTP server
+        // Admin Dashboard & Prometheus metrics HTTP server
         if config.metrics.enabled {
             let bind = config.metrics.http_bind;
-            let metrics_ref = Arc::clone(&state.metrics);
+            let st = Arc::clone(&state);
             let rx = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
-                if let Err(e) = serve_metrics(bind, metrics_ref, rx).await {
-                    error!(error = %e, "Prometheus metrics server exited with error");
+                if let Err(e) = serve_metrics(bind, st, rx).await {
+                    error!(error = %e, "Admin Dashboard / Prometheus HTTP server exited with error");
                 }
             }));
         }

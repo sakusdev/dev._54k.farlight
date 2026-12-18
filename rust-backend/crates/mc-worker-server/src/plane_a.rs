@@ -47,6 +47,8 @@ pub async fn serve_plane_a_tcp(
                 };
                 let _ = stream.set_nodelay(true);
                 info!(%peer, "Plane A TCP connection accepted");
+                state.metrics.set_last_peer(peer.to_string());
+                state.metrics.push_log(format!("[Farlight] Plane A TCP connected: {peer}"));
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     if let Err(e) = handle_plane_a_stream(stream, state).await {
@@ -210,12 +212,17 @@ where
                 }
 
                 PlaneAMessage::RegisterWorldContext(reg) => {
+                    let dim = reg.dimension_id.clone();
                     let ack = state.register_world_context(reg);
                     info!(
                         world_ctx_id = ack.world_ctx_id,
                         mode = ?ack.mode,
                         "registered world context"
                     );
+                    state.metrics.push_log(format!(
+                        "[Farlight] Compiled SIMD worldgen pipeline: {} (ctx={}, mode={:?})",
+                        dim, ack.world_ctx_id, ack.mode
+                    ));
                     let mut payload = BytesMut::new();
                     ack.encode(&mut payload);
                     let _ = tx
@@ -262,10 +269,12 @@ where
                                 item.chunk_z,
                                 item.precomputed_biomes.as_deref(),
                             );
-                            metrics.observe_chunk_gen_latency(start.elapsed());
-                            metrics
-                                .chunks_generated_total
-                                .fetch_add(1, Ordering::Relaxed);
+                            metrics.record_chunk_generated(
+                                world.world_ctx_id,
+                                item.chunk_x,
+                                item.chunk_z,
+                                start.elapsed(),
+                            );
                             payload
                         });
 

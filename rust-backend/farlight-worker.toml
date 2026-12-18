@@ -31,9 +31,9 @@ db_path = "./data/farlight-lod.redb"
 zstd_level = 3
 
 [metrics]
-# Prometheus HTTP scrape endpoint (/metrics and /healthz)
+# Admin Dashboard (/) & Prometheus HTTP scrape endpoint (/metrics, /api/status, /healthz)
 enabled = true
-http_bind = "127.0.0.1:9100"
+http_bind = "0.0.0.0:9100"
 
 [auth]
 # Clock skew tolerance (seconds) when verifying Plane B HMAC-SHA256 client tokens
