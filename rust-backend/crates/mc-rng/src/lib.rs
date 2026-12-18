@@ -47,6 +47,16 @@ pub enum AnyRandom {
     Legacy(LegacyRandomSource),
 }
 
+impl AnyRandom {
+    /// Forks a positional factory from this RNG (`RandomSource.forkPositional()`).
+    pub fn fork_positional(&mut self) -> AnyPositionalFactory {
+        match self {
+            Self::Xoroshiro(r) => AnyPositionalFactory::Xoroshiro(r.fork_positional()),
+            Self::Legacy(r) => AnyPositionalFactory::Legacy(r.fork_positional()),
+        }
+    }
+}
+
 impl RandomSource for AnyRandom {
     #[inline]
     fn next_int(&mut self) -> i32 {

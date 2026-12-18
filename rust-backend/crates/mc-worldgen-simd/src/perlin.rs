@@ -162,17 +162,19 @@ const INPUT_FACTOR: f64 = 1.018_126_888_217_522_7; // 337.0 / 331.0
 impl NormalNoise {
     pub fn create(params: &NoiseParameters, factory: &AnyPositionalFactory, name: &str) -> Self {
         let mut rng = factory.from_hash_of(name);
+        let first_factory = rng.fork_positional();
         let first = PerlinNoise::create(
             &mut rng,
             params.first_octave,
             &params.amplitudes,
-            Some(factory),
+            Some(&first_factory),
         );
+        let second_factory = rng.fork_positional();
         let second = PerlinNoise::create(
             &mut rng,
             params.first_octave,
             &params.amplitudes,
-            Some(factory),
+            Some(&second_factory),
         );
 
         let mut min_nz = i32::MAX;
