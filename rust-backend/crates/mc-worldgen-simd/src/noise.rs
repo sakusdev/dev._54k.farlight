@@ -25,6 +25,23 @@ const GRADIENT: [[f64; 3]; 16] = [
     [0.0, -1.0, -1.0],
 ];
 
+/// Split SoA gradient tables for direct AVX2 `vgatherdpd` loading (exact match to `GRADIENT`).
+#[cfg(target_arch = "x86_64")]
+const GRAD_X: [f64; 16] = [
+    1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0,
+    0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0,
+];
+#[cfg(target_arch = "x86_64")]
+const GRAD_Y: [f64; 16] = [
+    1.0, 1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0,
+    1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0,
+];
+#[cfg(target_arch = "x86_64")]
+const GRAD_Z: [f64; 16] = [
+    0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -1.0, -1.0,
+    1.0, 1.0, -1.0, -1.0, 0.0, 1.0, 0.0, -1.0,
+];
+
 /// Vanilla `net.minecraft.world.level.levelgen.synth.ImprovedNoise`.
 #[derive(Debug, Clone)]
 pub struct ImprovedNoise {
@@ -32,6 +49,9 @@ pub struct ImprovedNoise {
     pub yo: f64,
     pub zo: f64,
     p: [u8; 256],
+    /// Pre-widened `i32` permutation table for zero-conversion AVX2 `vpgatherdd` lookups.
+    #[cfg(target_arch = "x86_64")]
+    p32: [i32; 256],
 }
 
 impl ImprovedNoise {
@@ -48,7 +68,16 @@ impl ImprovedNoise {
             let j = rng.next_int_bound(256 - i as i32) as usize;
             p.swap(i, i + j);
         }
-        Self { xo, yo, zo, p }
+        #[cfg(target_arch = "x86_64")]
+        let p32 = std::array::from_fn(|i| p[i] as i32);
+        Self {
+            xo,
+            yo,
+            zo,
+            p,
+            #[cfg(target_arch = "x86_64")]
+            p32,
+        }
     }
 
     #[inline]
@@ -128,9 +157,150 @@ impl ImprovedNoise {
         lerp3(u, v, w, g000, g100, g010, g110, g001, g101, g011, g111)
     }
 
-    /// 4-lane SIMD evaluation using `wide::f64x4` with identical IEEE 754 math to [`Self::noise`].
+    /// 4-lane SIMD evaluation using hand-tuned AVX2 intrinsics on x86_64 (`vroundpd`, `vpgatherdd`,
+    /// `vgatherdpd`, `vmulpd`, `vaddpd`, `vsubpd`) with bit-for-bit IEEE 754 parity to [`Self::noise`].
     #[inline]
     pub fn noise_4x(&self, x: f64x4, y: f64x4, z: f64x4) -> f64x4 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            // SAFETY: `target_feature = "avx2"` is guaranteed at compile time on this target.
+            unsafe { self.noise_4x_avx2(x, y, z) }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            self.noise_4x_fallback(x, y, z)
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn noise_4x_avx2(&self, x: f64x4, y: f64x4, z: f64x4) -> f64x4 {
+        use std::arch::x86_64::*;
+
+        let vx = _mm256_loadu_pd(x.as_array_ref().as_ptr());
+        let vy = _mm256_loadu_pd(y.as_array_ref().as_ptr());
+        let vz = _mm256_loadu_pd(z.as_array_ref().as_ptr());
+
+        let dx = _mm256_add_pd(vx, _mm256_set1_pd(self.xo));
+        let dy = _mm256_add_pd(vy, _mm256_set1_pd(self.yo));
+        let dz = _mm256_add_pd(vz, _mm256_set1_pd(self.zo));
+
+        // Hardware vroundpd floor + vcvttpd2dq int32 conversion (zero scalar unpacking)
+        let flx = _mm256_floor_pd(dx);
+        let fly = _mm256_floor_pd(dy);
+        let flz = _mm256_floor_pd(dz);
+
+        let ix = _mm256_cvttpd_epi32(flx);
+        let iy = _mm256_cvttpd_epi32(fly);
+        let iz = _mm256_cvttpd_epi32(flz);
+
+        let fx = _mm256_sub_pd(dx, flx);
+        let fy = _mm256_sub_pd(dy, fly);
+        let fz = _mm256_sub_pd(dz, flz);
+
+        let one_i = _mm_set1_epi32(1);
+        let mask_ff = _mm_set1_epi32(0xFF);
+        let mask_0f = _mm_set1_epi32(0x0F);
+        let p_ptr = self.p32.as_ptr();
+
+        #[inline(always)]
+        unsafe fn perm4(p_ptr: *const i32, idx: __m128i, mask_ff: __m128i) -> __m128i {
+            _mm_i32gather_epi32::<4>(p_ptr, _mm_and_si128(idx, mask_ff))
+        }
+
+        let a = perm4(p_ptr, ix, mask_ff);
+        let b = perm4(p_ptr, _mm_add_epi32(ix, one_i), mask_ff);
+
+        let aa = perm4(p_ptr, _mm_add_epi32(a, iy), mask_ff);
+        let ab = perm4(p_ptr, _mm_add_epi32(_mm_add_epi32(a, iy), one_i), mask_ff);
+        let ba = perm4(p_ptr, _mm_add_epi32(b, iy), mask_ff);
+        let bb = perm4(p_ptr, _mm_add_epi32(_mm_add_epi32(b, iy), one_i), mask_ff);
+
+        let iz1 = _mm_add_epi32(iz, one_i);
+        let h000 = _mm_and_si128(perm4(p_ptr, _mm_add_epi32(aa, iz), mask_ff), mask_0f);
+        let h100 = _mm_and_si128(perm4(p_ptr, _mm_add_epi32(ba, iz), mask_ff), mask_0f);
+        let h010 = _mm_and_si128(perm4(p_ptr, _mm_add_epi32(ab, iz), mask_ff), mask_0f);
+        let h110 = _mm_and_si128(perm4(p_ptr, _mm_add_epi32(bb, iz), mask_ff), mask_0f);
+        let h001 = _mm_and_si128(perm4(p_ptr, _mm_add_epi32(aa, iz1), mask_ff), mask_0f);
+        let h101 = _mm_and_si128(perm4(p_ptr, _mm_add_epi32(ba, iz1), mask_ff), mask_0f);
+        let h011 = _mm_and_si128(perm4(p_ptr, _mm_add_epi32(ab, iz1), mask_ff), mask_0f);
+        let h111 = _mm_and_si128(perm4(p_ptr, _mm_add_epi32(bb, iz1), mask_ff), mask_0f);
+
+        let gx_ptr = GRAD_X.as_ptr();
+        let gy_ptr = GRAD_Y.as_ptr();
+        let gz_ptr = GRAD_Z.as_ptr();
+
+        #[inline(always)]
+        unsafe fn grad_dot4(
+            h: __m128i,
+            x: __m256d,
+            y: __m256d,
+            z: __m256d,
+            gx_ptr: *const f64,
+            gy_ptr: *const f64,
+            gz_ptr: *const f64,
+        ) -> __m256d {
+            let gx = _mm256_i32gather_pd::<8>(gx_ptr, h);
+            let gy = _mm256_i32gather_pd::<8>(gy_ptr, h);
+            let gz = _mm256_i32gather_pd::<8>(gz_ptr, h);
+            // Strict IEEE 754 order: (gx * x + gy * y) + gz * z (no FMA)
+            let p0 = _mm256_mul_pd(gx, x);
+            let p1 = _mm256_mul_pd(gy, y);
+            let p2 = _mm256_mul_pd(gz, z);
+            _mm256_add_pd(_mm256_add_pd(p0, p1), p2)
+        }
+
+        let one_d = _mm256_set1_pd(1.0);
+        let fx1 = _mm256_sub_pd(fx, one_d);
+        let fy1 = _mm256_sub_pd(fy, one_d);
+        let fz1 = _mm256_sub_pd(fz, one_d);
+
+        let g000 = grad_dot4(h000, fx, fy, fz, gx_ptr, gy_ptr, gz_ptr);
+        let g100 = grad_dot4(h100, fx1, fy, fz, gx_ptr, gy_ptr, gz_ptr);
+        let g010 = grad_dot4(h010, fx, fy1, fz, gx_ptr, gy_ptr, gz_ptr);
+        let g110 = grad_dot4(h110, fx1, fy1, fz, gx_ptr, gy_ptr, gz_ptr);
+        let g001 = grad_dot4(h001, fx, fy, fz1, gx_ptr, gy_ptr, gz_ptr);
+        let g101 = grad_dot4(h101, fx1, fy, fz1, gx_ptr, gy_ptr, gz_ptr);
+        let g011 = grad_dot4(h011, fx, fy1, fz1, gx_ptr, gy_ptr, gz_ptr);
+        let g111 = grad_dot4(h111, fx1, fy1, fz1, gx_ptr, gy_ptr, gz_ptr);
+
+        #[inline(always)]
+        unsafe fn smooth4(t: __m256d) -> __m256d {
+            let six = _mm256_set1_pd(6.0);
+            let fifteen = _mm256_set1_pd(15.0);
+            let ten = _mm256_set1_pd(10.0);
+            let t2 = _mm256_mul_pd(t, t);
+            let t3 = _mm256_mul_pd(t2, t);
+            let inner = _mm256_add_pd(_mm256_mul_pd(t, _mm256_sub_pd(_mm256_mul_pd(t, six), fifteen)), ten);
+            _mm256_mul_pd(t3, inner)
+        }
+
+        #[inline(always)]
+        unsafe fn lerp4(d: __m256d, s: __m256d, e: __m256d) -> __m256d {
+            _mm256_add_pd(s, _mm256_mul_pd(d, _mm256_sub_pd(e, s)))
+        }
+
+        let u = smooth4(fx);
+        let v = smooth4(fy);
+        let w = smooth4(fz);
+
+        let x00 = lerp4(u, g000, g100);
+        let x10 = lerp4(u, g010, g110);
+        let x01 = lerp4(u, g001, g101);
+        let x11 = lerp4(u, g011, g111);
+        let y0 = lerp4(v, x00, x10);
+        let y1 = lerp4(v, x01, x11);
+        let res = lerp4(w, y0, y1);
+
+        let mut out = [0.0f64; 4];
+        _mm256_storeu_pd(out.as_mut_ptr(), res);
+        f64x4::new(out)
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[inline]
+    fn noise_4x_fallback(&self, x: f64x4, y: f64x4, z: f64x4) -> f64x4 {
         let dx = x + f64x4::splat(self.xo);
         let dy = y + f64x4::splat(self.yo);
         let dz = z + f64x4::splat(self.zo);
