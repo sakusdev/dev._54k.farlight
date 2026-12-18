@@ -1,16 +1,15 @@
 # Farlight Phase 1 Rust Worker Server Configuration
 
 [runtime]
-# Dedicated Tokio async I/O worker threads (0 = auto: 1 on <=4-core PCs, 2 on 6+ cores)
-io_worker_threads = 0
-# Dedicated Rayon compute pool threads (0 = auto: reserves headroom for MC on <=4-core PCs)
-compute_threads = 0
+# Dedicated chunk-gen worker host (4-core i5-6500T): 1 I/O thread + 3 AVX2 compute threads
+io_worker_threads = 1
+compute_threads = 3
 
 [plane_a]
-# Unix Domain Socket path for same-host Minecraft server <-> Rust worker IPC (Unix only)
+# Unix Domain Socket path (optional for local IPC)
 unix_socket = "/tmp/farlight-worker.sock"
-# TCP listen address for remote or Windows Minecraft server connections
-tcp_bind = "127.0.0.1:25580"
+# Bind on LAN so NeoForge server (192.168.1.20) can connect to 192.168.1.24:25580
+tcp_bind = "0.0.0.0:25580"
 # Maximum permitted framed message payload size (bytes)
 max_frame_bytes = 16777216
 

@@ -54,13 +54,13 @@ public final class FarlightConfig {
                     .define("backendEnabled", true);
             embeddedWorkerEnabled = builder
                     .comment("Automatically extract and launch the bundled farlight-worker binary from the mod JAR on server start.")
-                    .define("embeddedWorkerEnabled", true);
+                    .define("embeddedWorkerEnabled", false);
             backendTransport = builder
                     .comment("Transport used for Plane A (MC Server <-> Rust backend): TCP or UDS (Unix Domain Socket).")
-                    .defineEnum("backendTransport", BackendTransport.UDS);
+                    .defineEnum("backendTransport", BackendTransport.TCP);
             backendHost = builder
                     .comment("Hostname or IP of the Rust worker backend when backendTransport is TCP.")
-                    .define("backendHost", "127.0.0.1");
+                    .define("backendHost", "192.168.1.24");
             backendPort = builder
                     .comment("TCP port of the Rust worker backend for Plane A.")
                     .defineInRange("backendPort", 25580, 1, 65535);
@@ -69,7 +69,7 @@ public final class FarlightConfig {
                     .define("backendUdsPath", "/tmp/farlight-worker.sock");
             inFlightLimit = builder
                     .comment("Maximum number of in-flight chunk requests before dropping new Prefetch batches.")
-                    .defineInRange("inFlightLimit", 24, 4, 4096);
+                    .defineInRange("inFlightLimit", 48, 4, 4096);
             immediateTimeoutMs = builder
                     .comment("Timeout in milliseconds for Immediate chunk generation before falling back to vanilla.")
                     .defineInRange("immediateTimeoutMs", 1200, 100, 30000);
