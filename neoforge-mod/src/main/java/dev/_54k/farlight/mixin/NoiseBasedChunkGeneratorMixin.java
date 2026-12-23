@@ -37,6 +37,21 @@ public abstract class NoiseBasedChunkGeneratorMixin {
             ChunkAccess chunk
     );
 
+    @Inject(method = "createBiomes", at = @At("HEAD"))
+    private void farlight$prefetchOnCreateBiomes(
+            RandomState randomState,
+            Blender blender,
+            StructureManager structureManager,
+            ChunkAccess chunk,
+            CallbackInfoReturnable<CompletableFuture<ChunkAccess>> cir
+    ) {
+        if (blender != Blender.empty() || hasTerrainAdaptingStructure(chunk)) {
+            return;
+        }
+        NoiseBasedChunkGenerator self = (NoiseBasedChunkGenerator) (Object) this;
+        FarlightServerManager.getInstance().prefetchBeforeNoise(self, chunk);
+    }
+
     @Inject(method = "fillFromNoise", at = @At("HEAD"), cancellable = true)
     private void farlight$fillFromNoise(
             Blender blender,

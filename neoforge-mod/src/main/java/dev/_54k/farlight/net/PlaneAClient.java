@@ -128,6 +128,10 @@ public final class PlaneAClient implements AutoCloseable {
         return inFlightLimit;
     }
 
+    public boolean hasPendingChunk(int worldCtxId, int chunkX, int chunkZ) {
+        return pendingChunks.containsKey(new ChunkKey(worldCtxId, chunkX, chunkZ));
+    }
+
     public void start() {
         if (closed.get()) {
             return;

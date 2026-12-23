@@ -293,8 +293,29 @@ public final class FarlightServerManager {
     }
 
     /**
+     * Proactively dispatches a non-blocking Prefetch request to Rust when a chunk enters
+     * {@code createBiomes}, overlapping Rust 3D noise computation with JVM TerraBlender biome work.
+     */
+    public void prefetchBeforeNoise(NoiseBasedChunkGenerator generator, ChunkAccess chunk) {
+        if (!FarlightConfig.SERVER.prefetchEnabled.get()) {
+            return;
+        }
+        WorldContextState ctx = contextsByGenerator.get(generator);
+        PlaneAClient client = this.planeAClient;
+        if (ctx == null || !ctx.isRegistered() || !ctx.mode().isOffloadable() || client == null || !client.isConnected()) {
+            return;
+        }
+        ChunkPos pos = chunk.getPos();
+        if (prefetchManager.hasCached(ctx.worldCtxId(), pos.toLong())
+                || client.hasPendingChunk(ctx.worldCtxId(), pos.x, pos.z)) {
+            return;
+        }
+        client.submitPrefetchBatch(ctx.worldCtxId(), java.util.List.of(new PlaneAClient.ChunkGenItem(pos.x, pos.z, null)));
+    }
+
+    /**
      * Attempts to fulfill {@code fillFromNoise} via Prefetch cache or Immediate Plane A request.
-     * Returns {@code null} if offload is unavailable for this generator (caller should run vanilla).
+     * Returns {@code null} if offload is unavailable or worker queue is saturated (overflows cleanly to local JVM/C2ME).
      */
     public CompletableFuture<ChunkAccess> tryOffloadFillFromNoise(
             NoiseBasedChunkGenerator generator,
@@ -309,16 +330,21 @@ public final class FarlightServerManager {
         ChunkPos pos = chunk.getPos();
         long chunkLong = pos.toLong();
 
-        // 1. Fast path: check PrefetchManager Caffeine cache
+        // 1. Fast path: check PrefetchManager cache (often already populated during createBiomes!)
         ChunkPayload prefetched = prefetchManager.takePrefetched(ctx.worldCtxId(), chunkLong);
         if (prefetched != null) {
             applyChunkPayload(ctx, chunk, prefetched);
             return CompletableFuture.completedFuture(chunk);
         }
 
-        // 2. In NoiseOnly mode Rust evaluates pure 3D noise + aquifers without biomes (JVM preserves
-        //    TerraBlender biomes & SurfaceRules), so skip extracting/compressing 1,536 quart biomes.
-        // 3. Submit Immediate request on Plane A
+        // 2. Hybrid overflow protection for C2ME bursts: if Rust worker is already at inFlightLimit
+        //    and this chunk isn't already in-flight, let local C2ME threads generate it instead of queueing.
+        if (!client.hasPendingChunk(ctx.worldCtxId(), pos.x, pos.z)
+                && client.getInFlightChunks() >= client.getInFlightLimit()) {
+            return null;
+        }
+
+        // 3. Submit Immediate request on Plane A (joins in-flight Prefetch seamlessly if already sent)
         return client.requestImmediateChunk(ctx.worldCtxId(), pos.x, pos.z, null)
                 .thenApply(payload -> {
                     applyChunkPayload(ctx, chunk, payload);

@@ -105,6 +105,13 @@ public final class PrefetchManager {
     }
 
     /**
+     * Returns true if a prefetched {@link ChunkPayload} is currently cached.
+     */
+    public boolean hasCached(int worldCtxId, long chunkPosLong) {
+        return cache.getIfPresent(new PrefetchKey(worldCtxId, chunkPosLong)) != null;
+    }
+
+    /**
      * Retrieves and removes a prefetched {@link ChunkPayload} if present in the cache.
      */
     public ChunkPayload takePrefetched(int worldCtxId, long chunkPosLong) {
@@ -209,20 +216,19 @@ public final class PrefetchManager {
         if (cache.getIfPresent(key) != null || recentlySubmitted.getIfPresent(key) != null) {
             return;
         }
-        // Skip chunks that have already reached or passed ChunkStatus.NOISE (including FULL chunks),
-        // while proactively prefetching queued chunks still in EMPTY/STRUCTURES/BIOMES on the JVM!
+        // Never call `chunkMap.isOldChunkAround` on the main server thread (it calls `.join()` on disk I/O
+        // and can stall C2ME/server ticks). Instead, only prefetch chunks that Minecraft/C2ME has actively
+        // queued for fresh generation (status present and strictly before ChunkStatus.NOISE), guaranteeing
+        // zero disk I/O and zero wasted work on already-persisted chunks.
         ChunkHolder holder = chunkMap.getUpdatingChunkIfPresent(chunkLong);
         if (holder == null) {
             holder = chunkMap.getVisibleChunkIfPresent(chunkLong);
         }
-        if (holder != null) {
-            ChunkStatus latest = holder.getLatestStatus();
-            if (latest != null && latest.isOrAfter(ChunkStatus.NOISE)) {
-                return;
-            }
+        if (holder == null) {
+            return;
         }
-        // Skip chunks already persisted on disk
-        if (chunkMap.isOldChunkAround(new ChunkPos(cx, cz), 0)) {
+        ChunkStatus latest = holder.getLatestStatus();
+        if (latest == null || latest.isOrAfter(ChunkStatus.NOISE)) {
             return;
         }
         recentlySubmitted.put(key, Boolean.TRUE);
