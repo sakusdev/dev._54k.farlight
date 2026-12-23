@@ -23,6 +23,7 @@ import io.netty.channel.epoll.EpollSocketChannel;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.channel.unix.DomainSocketAddress;
+import net.minecraft.Util;
 
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
@@ -61,7 +62,16 @@ public final class PlaneAClient implements AutoCloseable {
     private final AtomicBoolean reconnecting = new AtomicBoolean(false);
 
     private final ConcurrentHashMap<Integer, CompletableFuture<FrameCodec.Frame>> pendingFrames = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<ChunkKey, CompletableFuture<ChunkPayload>> pendingChunks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<ChunkKey, PendingChunk> pendingChunks = new ConcurrentHashMap<>();
+
+    private static final class PendingChunk {
+        final CompletableFuture<ChunkPayload> future = new CompletableFuture<>();
+        final AtomicBoolean immediateClaimed;
+
+        PendingChunk(boolean immediate) {
+            this.immediateClaimed = new AtomicBoolean(immediate);
+        }
+    }
 
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "farlight-plane-a-scheduler");
@@ -216,10 +226,10 @@ public final class PlaneAClient implements AutoCloseable {
                 fut.completeExceptionally(ex);
             }
         });
-        pendingChunks.forEach((key, fut) -> {
-            if (pendingChunks.remove(key, fut)) {
+        pendingChunks.forEach((key, entry) -> {
+            if (pendingChunks.remove(key, entry)) {
                 inFlightChunks.updateAndGet(v -> Math.max(0, v - 1));
-                fut.completeExceptionally(ex);
+                entry.future.completeExceptionally(ex);
             }
         });
     }
@@ -272,15 +282,17 @@ public final class PlaneAClient implements AutoCloseable {
         }
 
         ChunkKey key = new ChunkKey(worldCtxId, chunkX, chunkZ);
-        CompletableFuture<ChunkPayload> existing = pendingChunks.get(key);
+        PendingChunk existing = pendingChunks.get(key);
         if (existing != null) {
-            return existing;
+            existing.immediateClaimed.set(true);
+            return existing.future;
         }
 
-        CompletableFuture<ChunkPayload> future = new CompletableFuture<>();
-        CompletableFuture<ChunkPayload> prev = pendingChunks.putIfAbsent(key, future);
+        PendingChunk entry = new PendingChunk(true);
+        PendingChunk prev = pendingChunks.putIfAbsent(key, entry);
         if (prev != null) {
-            return prev;
+            prev.immediateClaimed.set(true);
+            return prev.future;
         }
 
         inFlightChunks.incrementAndGet();
@@ -288,15 +300,15 @@ public final class PlaneAClient implements AutoCloseable {
         sendGenerateChunkBatch(worldCtxId, ProtocolConstants.PRIORITY_IMMEDIATE, batch);
 
         scheduler.schedule(() -> {
-            if (pendingChunks.remove(key, future)) {
+            if (pendingChunks.remove(key, entry)) {
                 inFlightChunks.updateAndGet(v -> Math.max(0, v - 1));
-                future.completeExceptionally(new TimeoutException(
+                entry.future.completeExceptionally(new TimeoutException(
                         "Immediate chunk (" + chunkX + "," + chunkZ + ") timed out after " + immediateTimeoutMs + "ms"
                 ));
             }
         }, immediateTimeoutMs, TimeUnit.MILLISECONDS);
 
-        return future;
+        return entry.future;
     }
 
     /**
@@ -315,24 +327,27 @@ public final class PlaneAClient implements AutoCloseable {
         }
 
         List<ChunkGenItem> bounded = items.size() <= batchSize ? items : items.subList(0, batchSize);
-        inFlightChunks.addAndGet(bounded.size());
+        List<ChunkGenItem> toSend = new java.util.ArrayList<>(bounded.size());
         for (ChunkGenItem item : bounded) {
             ChunkKey key = new ChunkKey(worldCtxId, item.chunkX(), item.chunkZ());
-            CompletableFuture<ChunkPayload> fut = new CompletableFuture<>();
-            if (pendingChunks.putIfAbsent(key, fut) == null) {
+            PendingChunk entry = new PendingChunk(false);
+            if (pendingChunks.putIfAbsent(key, entry) == null) {
+                inFlightChunks.incrementAndGet();
+                toSend.add(item);
                 // Prefetch timeout cleans up in-flight counter without throwing to server thread
                 scheduler.schedule(() -> {
-                    if (pendingChunks.remove(key, fut)) {
+                    if (pendingChunks.remove(key, entry)) {
                         inFlightChunks.updateAndGet(v -> Math.max(0, v - 1));
-                        fut.cancel(false);
+                        entry.future.cancel(false);
                     }
                 }, Math.max(5000L, immediateTimeoutMs * 4L), TimeUnit.MILLISECONDS);
-            } else {
-                inFlightChunks.updateAndGet(v -> Math.max(0, v - 1));
             }
         }
 
-        sendGenerateChunkBatch(worldCtxId, ProtocolConstants.PRIORITY_PREFETCH, bounded);
+        if (toSend.isEmpty()) {
+            return false;
+        }
+        sendGenerateChunkBatch(worldCtxId, ProtocolConstants.PRIORITY_PREFETCH, toSend);
         return true;
     }
 
@@ -493,12 +508,20 @@ public final class PlaneAClient implements AutoCloseable {
             if (frame.msgId() == ProtocolConstants.MSG_CHUNK_PAYLOAD) {
                 ChunkPayload chunk = ChunkPayload.fromBytes(frame.payload());
                 ChunkKey key = new ChunkKey(chunk.worldCtxId(), chunk.chunkX(), chunk.chunkZ());
-                CompletableFuture<ChunkPayload> pending = pendingChunks.remove(key);
-                if (pending != null) {
+                PendingChunk entry = pendingChunks.remove(key);
+                if (entry != null) {
                     inFlightChunks.updateAndGet(v -> Math.max(0, v - 1));
-                    pending.complete(chunk);
+                    if (entry.immediateClaimed.get()) {
+                        // Complete off the Netty I/O thread so PalettedContainer injection and
+                        // downstream Minecraft ChunkStep callbacks never stall socket reads.
+                        Util.backgroundExecutor().execute(() -> entry.future.complete(chunk));
+                    } else {
+                        unsolicitedChunkListener.accept(chunk);
+                        entry.future.complete(chunk);
+                    }
+                } else {
+                    unsolicitedChunkListener.accept(chunk);
                 }
-                unsolicitedChunkListener.accept(chunk);
                 return;
             }
 

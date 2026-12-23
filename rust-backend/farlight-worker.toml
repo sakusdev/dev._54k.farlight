@@ -1,9 +1,9 @@
 # Farlight Phase 1 Rust Worker Server Configuration
 
 [runtime]
-# Dedicated chunk-gen worker host (4-core i5-6500T): 1 I/O thread + 3 AVX2 compute threads
+# Dedicated chunk-gen worker host (4-core i5-6500T): 1 I/O thread + 4 AVX2 compute threads
 io_worker_threads = 1
-compute_threads = 3
+compute_threads = 4
 
 [plane_a]
 # Unix Domain Socket path (optional for local IPC)

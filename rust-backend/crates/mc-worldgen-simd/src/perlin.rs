@@ -318,6 +318,77 @@ impl BlendedNoise {
 
         clamped_lerp(min_val / 512.0, max_val / 512.0, blend) / 128.0
     }
+
+    /// 4-lane AVX2 SIMD evaluation matching [`Self::compute`] bit-for-bit.
+    pub fn compute_4x(&self, xs: [i32; 4], ys: [i32; 4], zs: [i32; 4]) -> f64x4 {
+        let vx = f64x4::new([xs[0] as f64, xs[1] as f64, xs[2] as f64, xs[3] as f64]);
+        let vy = f64x4::new([ys[0] as f64, ys[1] as f64, ys[2] as f64, ys[3] as f64]);
+        let vz = f64x4::new([zs[0] as f64, zs[1] as f64, zs[2] as f64, zs[3] as f64]);
+
+        let dx = vx * f64x4::splat(self.xz_multiplier);
+        let dy = vy * f64x4::splat(self.y_multiplier);
+        let dz = vz * f64x4::splat(self.xz_multiplier);
+
+        let mx = dx / f64x4::splat(self.xz_factor);
+        let my = dy / f64x4::splat(self.y_factor);
+        let mz = dz / f64x4::splat(self.xz_factor);
+
+        let smear = self.y_multiplier * self.smear_scale_multiplier;
+        let main_smear = smear / self.y_factor;
+
+        let mut main_val = f64x4::splat(0.0);
+        let mut factor = 1.0_f64;
+        for i in 0..8 {
+            if let Some(oct) = self.main_noise.get_octave(i) {
+                let vf = f64x4::splat(factor);
+                let my_f = my * vf;
+                main_val += oct.noise_with_y_scale_4x(
+                    wrap_4x(mx * vf),
+                    wrap_4x(my_f),
+                    wrap_4x(mz * vf),
+                    main_smear * factor,
+                    my_f,
+                ) / vf;
+            }
+            factor /= 2.0;
+        }
+        let blend_v = (main_val / f64x4::splat(10.0) + f64x4::splat(1.0)) / f64x4::splat(2.0);
+        let blend_arr = blend_v.to_array();
+        let need_min = blend_arr.iter().any(|&b| b < 1.0);
+        let need_max = blend_arr.iter().any(|&b| b > 0.0);
+
+        let mut min_val = f64x4::splat(0.0);
+        let mut max_val = f64x4::splat(0.0);
+        let mut factor = 1.0_f64;
+        for i in 0..16 {
+            let vf = f64x4::splat(factor);
+            let wx = wrap_4x(dx * vf);
+            let dy_f = dy * vf;
+            let wy = wrap_4x(dy_f);
+            let wz = wrap_4x(dz * vf);
+            let ys_f = smear * factor;
+            if need_min {
+                if let Some(oct) = self.min_limit_noise.get_octave(i) {
+                    min_val += oct.noise_with_y_scale_4x(wx, wy, wz, ys_f, dy_f) / vf;
+                }
+            }
+            if need_max {
+                if let Some(oct) = self.max_limit_noise.get_octave(i) {
+                    max_val += oct.noise_with_y_scale_4x(wx, wy, wz, ys_f, dy_f) / vf;
+                }
+            }
+            factor /= 2.0;
+        }
+
+        let min_arr = min_val.to_array();
+        let max_arr = max_val.to_array();
+        f64x4::new([
+            clamped_lerp(min_arr[0] / 512.0, max_arr[0] / 512.0, blend_arr[0]) / 128.0,
+            clamped_lerp(min_arr[1] / 512.0, max_arr[1] / 512.0, blend_arr[1]) / 128.0,
+            clamped_lerp(min_arr[2] / 512.0, max_arr[2] / 512.0, blend_arr[2]) / 128.0,
+            clamped_lerp(min_arr[3] / 512.0, max_arr[3] / 512.0, blend_arr[3]) / 128.0,
+        ])
+    }
 }
 
 /// Vanilla 2D `net.minecraft.world.level.levelgen.synth.SimplexNoise` used by `EndIslandDensityFunction`.
@@ -506,5 +577,19 @@ mod tests {
             perlin.get_octave(0).unwrap().xo,
             perlin.get_octave(15).unwrap().xo
         );
+    }
+
+    #[test]
+    fn blended_noise_simd_matches_scalar_bit_for_bit() {
+        let mut rng = LegacyRandomSource::new(123456);
+        let bn = BlendedNoise::new(&mut rng, 0.25, 0.125, 80.0, 160.0, 8.0);
+        let xs = [-160, -160, -160, -160];
+        let ys = [-32, 0, 48, 96];
+        let zs = [240, 240, 240, 240];
+        let simd = bn.compute_4x(xs, ys, zs).to_array();
+        for i in 0..4 {
+            let scalar = bn.compute(xs[i], ys[i], zs[i]);
+            assert_eq!(simd[i].to_bits(), scalar.to_bits(), "blended lane {i} mismatch");
+        }
     }
 }

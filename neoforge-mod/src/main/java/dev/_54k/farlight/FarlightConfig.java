@@ -69,7 +69,7 @@ public final class FarlightConfig {
                     .define("backendUdsPath", "/tmp/farlight-worker.sock");
             inFlightLimit = builder
                     .comment("Maximum number of in-flight chunk requests before dropping new Prefetch batches.")
-                    .defineInRange("inFlightLimit", 48, 4, 4096);
+                    .defineInRange("inFlightLimit", 128, 4, 4096);
             immediateTimeoutMs = builder
                     .comment("Timeout in milliseconds for Immediate chunk generation before falling back to vanilla.")
                     .defineInRange("immediateTimeoutMs", 1200, 100, 30000);

@@ -115,6 +115,22 @@ pub struct CompiledProgram {
     pub instructions: Vec<CompiledInst>,
 }
 
+/// Compile-time proven whole-cell fast-path structure for `final_density`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CellFastPath {
+    None,
+    /// `final_density = Squeeze(Mul(scale > 0, Interpolated(terrain_slot)))` (Nether & End).
+    SimpleSqueeze { terrain_slot: usize, scale: f64 },
+    /// `final_density = Min(Squeeze(Mul(scale > 0, Interpolated(terrain_slot))), RangeChoice(Interpolated(toggle_slot), min_inc, max_exc, Const(>0), _))` (Overworld).
+    SqueezeWithNoodle {
+        terrain_slot: usize,
+        scale: f64,
+        toggle_slot: usize,
+        min_inclusive: f64,
+        max_exclusive: f64,
+    },
+}
+
 /// Optimized `NoiseRouter` with register indices for each of the 15 vanilla outputs
 /// plus precomputed minimal dependency schedules for each evaluation stage.
 #[derive(Debug, Clone, PartialEq)]
@@ -142,12 +158,16 @@ pub struct CompiledRouter {
     pub interp_sources: Vec<u32>,
     /// Maps any register index -> `Some(slot)` into `interp_nodes` if it is an `Op::Interpolated` boundary.
     pub interp_slot_of_reg: Vec<Option<usize>>,
+    /// Compile-time proven whole-cell sky/solid/water fast path for `final_density`.
+    pub cell_fast_path: CellFastPath,
+    /// `true` if `router.erosion` is purely 2D (allows caching Deep Dark erosion bit alongside `prelim_surface`).
+    pub erosion_is_2d: bool,
 
     /// 2D (Y-independent) instructions needed for the chunk terrain grid (`initial_density` + `interp_sources` or `final_density`).
     pub terrain_grid_2d: Vec<u32>,
     /// 3D (Y-dependent) instructions needed for the chunk terrain grid.
     pub terrain_grid_3d: Vec<u32>,
-    /// Minimal 2D instructions needed to compute `initial_density_without_jaggedness` (for aquifer neighbor surface probes).
+    /// Minimal 2D instructions needed to compute `initial_density_without_jaggedness` (plus 2D `erosion` if applicable).
     pub prelim_2d_ops: Vec<u32>,
     /// Minimal 3D instructions needed to compute `initial_density_without_jaggedness`.
     pub prelim_3d_ops: Vec<u32>,
@@ -888,7 +908,13 @@ pub fn compile_router(ir: &NoiseRouterIr) -> Result<CompiledRouter, IrError> {
         }
     }
 
-    let prelim_all = collect_reachable(&insts, &[initial_density_without_jaggedness], false);
+    let erosion_is_2d = insts[erosion as usize].is_2d;
+    let prelim_roots: Vec<u32> = if erosion_is_2d {
+        vec![initial_density_without_jaggedness, erosion]
+    } else {
+        vec![initial_density_without_jaggedness]
+    };
+    let prelim_all = collect_reachable(&insts, &prelim_roots, false);
     let mut prelim_2d_ops = Vec::new();
     let mut prelim_3d_ops = Vec::new();
     for r in prelim_all {
@@ -898,6 +924,8 @@ pub fn compile_router(ir: &NoiseRouterIr) -> Result<CompiledRouter, IrError> {
             prelim_3d_ops.push(r);
         }
     }
+
+    let cell_fast_path = detect_cell_fast_path(&insts, final_density, &interp_slot_of_reg);
 
     let barrier_ops = collect_reachable(&insts, &[barrier], false);
     let floodedness_ops = collect_reachable(&insts, &[fluid_level_floodedness], false);
@@ -932,6 +960,8 @@ pub fn compile_router(ir: &NoiseRouterIr) -> Result<CompiledRouter, IrError> {
         interp_nodes,
         interp_sources,
         interp_slot_of_reg,
+        cell_fast_path,
+        erosion_is_2d,
         terrain_grid_2d,
         terrain_grid_3d,
         prelim_2d_ops,
@@ -943,6 +973,87 @@ pub fn compile_router(ir: &NoiseRouterIr) -> Result<CompiledRouter, IrError> {
         deep_dark_ops,
         biome_ops,
     })
+}
+
+/// Detects vanilla `Squeeze(Mul(>0, Interpolated))` and `Min(Squeeze(Mul(>0, Interpolated)), noodle)`
+/// shapes so the chunk block loop can skip entire 128-block sky/solid/ocean cells in O(1).
+fn detect_cell_fast_path(
+    insts: &[CompiledInst],
+    final_density: u32,
+    interp_slot_of_reg: &[Option<usize>],
+) -> CellFastPath {
+    let match_squeeze_mul = |r: u32| -> Option<(usize, f64)> {
+        let Op::Squeeze(inner) = insts[r as usize].op else {
+            return None;
+        };
+        match insts[inner as usize].op {
+            Op::Mul(a, b) => match (&insts[a as usize].op, &insts[b as usize].op) {
+                (Op::Constant(s), Op::Interpolated(_)) if *s > 0.0 => {
+                    interp_slot_of_reg[b as usize].map(|slot| (slot, *s))
+                }
+                (Op::Interpolated(_), Op::Constant(s)) if *s > 0.0 => {
+                    interp_slot_of_reg[a as usize].map(|slot| (slot, *s))
+                }
+                _ => None,
+            },
+            Op::Interpolated(_) => interp_slot_of_reg[inner as usize].map(|slot| (slot, 1.0)),
+            _ => None,
+        }
+    };
+
+    let match_noodle_guard = |r: u32| -> Option<(usize, f64, f64)> {
+        let Op::RangeChoice {
+            input,
+            min_inclusive,
+            max_exclusive,
+            when_in_range,
+            ..
+        } = insts[r as usize].op
+        else {
+            return None;
+        };
+        let slot = interp_slot_of_reg[input as usize]?;
+        if let Op::Constant(v) = insts[when_in_range as usize].op {
+            if v > 1.0 {
+                return Some((slot, min_inclusive, max_exclusive));
+            }
+        }
+        None
+    };
+
+    if let Some((terrain_slot, scale)) = match_squeeze_mul(final_density) {
+        return CellFastPath::SimpleSqueeze {
+            terrain_slot,
+            scale,
+        };
+    }
+
+    if let Op::Min(a, b) = insts[final_density as usize].op {
+        if let (Some((terrain_slot, scale)), Some((toggle_slot, min_inclusive, max_exclusive))) =
+            (match_squeeze_mul(a), match_noodle_guard(b))
+        {
+            return CellFastPath::SqueezeWithNoodle {
+                terrain_slot,
+                scale,
+                toggle_slot,
+                min_inclusive,
+                max_exclusive,
+            };
+        }
+        if let (Some((terrain_slot, scale)), Some((toggle_slot, min_inclusive, max_exclusive))) =
+            (match_squeeze_mul(b), match_noodle_guard(a))
+        {
+            return CellFastPath::SqueezeWithNoodle {
+                terrain_slot,
+                scale,
+                toggle_slot,
+                min_inclusive,
+                max_exclusive,
+            };
+        }
+    }
+
+    CellFastPath::None
 }
 
 #[cfg(test)]

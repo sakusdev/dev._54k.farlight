@@ -127,9 +127,14 @@ impl WorldContextState {
         precomputed_biomes: Option<&[u32]>,
     ) -> ChunkPayload {
         if let Some(eval) = &self.evaluator {
-            let generated = eval.generate_chunk(chunk_x, chunk_z, precomputed_biomes);
-            let include_biomes =
-                self.mode == WorldContextMode::FullOffload && !generated.biomes.is_empty();
+            let need_biomes = self.mode == WorldContextMode::FullOffload;
+            let generated = eval.generate_chunk_with_options(
+                chunk_x,
+                chunk_z,
+                precomputed_biomes,
+                need_biomes,
+            );
+            let include_biomes = need_biomes && !generated.biomes.is_empty();
             return ChunkPacker::pack(
                 self.world_ctx_id,
                 chunk_x,
@@ -390,6 +395,18 @@ impl WorkerState {
             block_classifier,
             evaluator,
         });
+
+        // Evict stale world contexts for the same dimension when the MC server reconnects,
+        // keeping worker RSS bounded across server restarts.
+        let stale_ids: Vec<u32> = self
+            .worlds
+            .iter()
+            .filter(|entry| entry.value().dimension_id == req.dimension_id)
+            .map(|entry| *entry.key())
+            .collect();
+        for old_id in stale_ids {
+            self.worlds.remove(&old_id);
+        }
 
         self.worlds.insert(world_ctx_id, ctx);
 

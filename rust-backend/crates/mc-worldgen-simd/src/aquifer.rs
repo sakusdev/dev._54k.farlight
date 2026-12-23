@@ -46,6 +46,8 @@ impl FluidStatus {
 pub trait AquiferSampler {
     /// Returns vanilla `NoiseChunk.preliminarySurfaceLevel(block_x, block_z)` (snapped to quart grid).
     fn prelim_surface(&mut self, block_x: i32, block_z: i32) -> i32;
+    /// Optional SIMD batch pre-warm for up to 13 surface sampling offsets around `(cx, cz)`.
+    fn prefetch_prelim_surfaces(&mut self, _coords: &[(i32, i32)]) {}
     /// Evaluates `router.fluid_level_floodedness` at block coordinates `(x, y, z)`.
     fn floodedness(&mut self, block_x: i32, block_y: i32, block_z: i32) -> f64;
     /// Evaluates `router.fluid_level_spread` at aquifer-cell coordinates `(floor_div(x,16), floor_div(y,40), floor_div(z,16))`.
@@ -209,30 +211,40 @@ impl NoiseBasedAquifer {
         sampler: &mut S,
     ) -> FluidStatus {
         let global = self.global_fluid(cy);
-        let mut min_surface = i32::MAX;
         let y_above = cy + 12;
         let y_below = cy - 12;
-        let mut center_flooded = false;
 
-        for (ox, oz) in SURFACE_SAMPLING_OFFSETS_IN_CHUNKS {
-            let px = cx + ox * 16;
-            let pz = cz + oz * 16;
+        // Check center (0, 0) first: if clearly above surface or flooded ocean right overhead,
+        // return early WITHOUT computing the other 12 chunk offsets!
+        let center_prelim = sampler.prelim_surface(cx, cz);
+        let center_plus_8 = center_prelim.saturating_add(8);
+        if y_below > center_plus_8 {
+            return global;
+        }
+        let mut center_flooded = false;
+        let center_g = self.global_fluid(center_plus_8);
+        if center_g.at(center_plus_8, self.air_state) != self.air_state {
+            center_flooded = true;
+            if y_above > center_plus_8 {
+                return center_g;
+            }
+        }
+
+        // Batch-prefetch the remaining 12 offsets in 4-wide AVX2 SIMD.
+        let mut rem_coords = [(0i32, 0i32); 12];
+        for (slot, &(ox, oz)) in SURFACE_SAMPLING_OFFSETS_IN_CHUNKS[1..].iter().enumerate() {
+            rem_coords[slot] = (cx + ox * 16, cz + oz * 16);
+        }
+        sampler.prefetch_prelim_surfaces(&rem_coords);
+
+        let mut min_surface = center_prelim;
+        for &(px, pz) in &rem_coords {
             let prelim = sampler.prelim_surface(px, pz);
             let surface_plus_8 = prelim.saturating_add(8);
-            let is_center = ox == 0 && oz == 0;
-            if is_center && y_below > surface_plus_8 {
-                return global;
-            }
-            let near_above = y_above > surface_plus_8;
-            if near_above || is_center {
+            if y_above > surface_plus_8 {
                 let g = self.global_fluid(surface_plus_8);
                 if g.at(surface_plus_8, self.air_state) != self.air_state {
-                    if is_center {
-                        center_flooded = true;
-                    }
-                    if near_above {
-                        return g;
-                    }
+                    return g;
                 }
             }
             min_surface = min_surface.min(prelim);

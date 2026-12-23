@@ -6,10 +6,12 @@ import dev._54k.farlight.proto.ChunkPayload;
 import dev._54k.farlight.proto.ProtocolConstants;
 import dev._54k.farlight.proto.WorldOffloadMode;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
@@ -31,10 +33,10 @@ import java.util.concurrent.ConcurrentHashMap;
  * {@code (worldCtxId, chunkPosLong)}.
  */
 public final class PrefetchManager {
-    private static final int TICK_INTERVAL = 5;
+    private static final int TICK_INTERVAL = 2;
     private static final double MIN_SPEED_BLOCKS_PER_SEC = 4.0;
-    private static final int CONE_HALF_WIDTH_CHUNKS = 2;
-    private static final int MAX_PREFETCH_BATCH_PER_TICK = 16;
+    private static final int CONE_HALF_WIDTH_CHUNKS = 3;
+    private static final int MAX_PREFETCH_BATCH_PER_TICK = 24;
 
     public record PrefetchKey(int worldCtxId, long chunkPosLong) {
     }
@@ -88,8 +90,8 @@ public final class PrefetchManager {
         }
     }
 
-    private final BoundedTtlCache<PrefetchKey, ChunkPayload> cache = new BoundedTtlCache<>(512, 30_000L);
-    private final BoundedTtlCache<PrefetchKey, Boolean> recentlySubmitted = new BoundedTtlCache<>(2048, 15_000L);
+    private final BoundedTtlCache<PrefetchKey, ChunkPayload> cache = new BoundedTtlCache<>(1024, 45_000L);
+    private final BoundedTtlCache<PrefetchKey, Boolean> recentlySubmitted = new BoundedTtlCache<>(4096, 20_000L);
 
     private final Map<UUID, Vec3> lastPlayerPos = new ConcurrentHashMap<>();
     private int tickCounter = 0;
@@ -123,7 +125,8 @@ public final class PrefetchManager {
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             ServerLevel level = player.serverLevel();
             FarlightServerManager.WorldContextState ctx = manager.getContext(level.dimension());
-            if (ctx == null || !ctx.isRegistered() || ctx.mode() != WorldOffloadMode.FULL_OFFLOAD) {
+            // Prefetch works in both NOISE_ONLY and FULL_OFFLOAD since Rust NoiseOnly needs no biomes.
+            if (ctx == null || !ctx.isRegistered() || !ctx.mode().isOffloadable()) {
                 continue;
             }
 
@@ -136,21 +139,7 @@ public final class PrefetchManager {
                 velocityPerSec = player.getDeltaMovement().scale(20.0);
             }
 
-            double horizSpeed = Math.hypot(velocityPerSec.x, velocityPerSec.z);
-            if (horizSpeed < MIN_SPEED_BLOCKS_PER_SEC) {
-                continue;
-            }
-
             int viewDist = server.getPlayerList().getViewDistance();
-            double dirX = velocityPerSec.x / horizSpeed;
-            double dirZ = velocityPerSec.z / horizSpeed;
-            double perpX = -dirZ;
-            double perpZ = dirX;
-
-            double lookaheadBlocks = Math.min(256.0, horizSpeed * horizonSeconds);
-            int startDistChunks = Math.max(2, viewDist - 1);
-            int endDistChunks = startDistChunks + Math.max(2, (int) Math.ceil(lookaheadBlocks / 16.0));
-
             int baseChunkX = player.chunkPosition().x;
             int baseChunkZ = player.chunkPosition().z;
             ChunkMap chunkMap = level.getChunkSource().chunkMap;
@@ -159,32 +148,41 @@ public final class PrefetchManager {
             int maxBatch = Math.min(MAX_PREFETCH_BATCH_PER_TICK, ProtocolConstants.MAX_CHUNK_BATCH_SIZE);
             List<PlaneAClient.ChunkGenItem> batch = new ArrayList<>(maxBatch);
 
-            for (int d = startDistChunks; d <= endDistChunks && batch.size() < maxBatch; d++) {
-                for (int w = -CONE_HALF_WIDTH_CHUNKS; w <= CONE_HALF_WIDTH_CHUNKS; w++) {
-                    int cx = baseChunkX + (int) Math.round(dirX * d + perpX * w);
-                    int cz = baseChunkZ + (int) Math.round(dirZ * d + perpZ * w);
-                    long chunkLong = ChunkPos.asLong(cx, cz);
-                    if (!seen.add(chunkLong)) {
-                        continue;
-                    }
-                    PrefetchKey key = new PrefetchKey(ctx.worldCtxId(), chunkLong);
-                    if (cache.getIfPresent(key) != null || recentlySubmitted.getIfPresent(key) != null) {
-                        continue;
-                    }
-                    // Skip chunks already loaded or actively generating on the server
-                    if (chunkMap.getVisibleChunkIfPresent(chunkLong) != null
-                            || chunkMap.getUpdatingChunkIfPresent(chunkLong) != null) {
-                        continue;
-                    }
-                    // Skip chunks already persisted in region files when fast region check confirms
-                    if (chunkMap.isOldChunkAround(new ChunkPos(cx, cz), 0)) {
-                        continue;
-                    }
+            double horizSpeed = Math.hypot(velocityPerSec.x, velocityPerSec.z);
+            if (horizSpeed >= MIN_SPEED_BLOCKS_PER_SEC) {
+                // Velocity-projected lookahead cone ahead of moving players
+                double dirX = velocityPerSec.x / horizSpeed;
+                double dirZ = velocityPerSec.z / horizSpeed;
+                double perpX = -dirZ;
+                double perpZ = dirX;
 
-                    recentlySubmitted.put(key, Boolean.TRUE);
-                    batch.add(new PlaneAClient.ChunkGenItem(cx, cz, null));
-                    if (batch.size() >= maxBatch) {
-                        break;
+                double lookaheadBlocks = Math.min(256.0, horizSpeed * horizonSeconds);
+                int startDistChunks = Math.max(2, viewDist - 2);
+                int endDistChunks = startDistChunks + Math.max(3, (int) Math.ceil(lookaheadBlocks / 16.0));
+
+                for (int d = startDistChunks; d <= endDistChunks && batch.size() < maxBatch; d++) {
+                    for (int w = -CONE_HALF_WIDTH_CHUNKS; w <= CONE_HALF_WIDTH_CHUNKS && batch.size() < maxBatch; w++) {
+                        int cx = baseChunkX + (int) Math.round(dirX * d + perpX * w);
+                        int cz = baseChunkZ + (int) Math.round(dirZ * d + perpZ * w);
+                        tryAddPrefetchCandidate(ctx.worldCtxId(), cx, cz, chunkMap, seen, batch);
+                    }
+                }
+            }
+
+            // Expanding radial ring prefetch for newly joined / slow players so Rust pre-generates
+            // upcoming rings while the JVM finishes BIOMES/SURFACE/FEATURES/LIGHT on earlier rings.
+            int ringCap = Math.min(viewDist + 1, 24);
+            for (int r = 1; r <= ringCap && batch.size() < maxBatch; r++) {
+                for (int dx = -r; dx <= r && batch.size() < maxBatch; dx++) {
+                    tryAddPrefetchCandidate(ctx.worldCtxId(), baseChunkX + dx, baseChunkZ - r, chunkMap, seen, batch);
+                    if (batch.size() < maxBatch) {
+                        tryAddPrefetchCandidate(ctx.worldCtxId(), baseChunkX + dx, baseChunkZ + r, chunkMap, seen, batch);
+                    }
+                }
+                for (int dz = -r + 1; dz <= r - 1 && batch.size() < maxBatch; dz++) {
+                    tryAddPrefetchCandidate(ctx.worldCtxId(), baseChunkX - r, baseChunkZ + dz, chunkMap, seen, batch);
+                    if (batch.size() < maxBatch) {
+                        tryAddPrefetchCandidate(ctx.worldCtxId(), baseChunkX + r, baseChunkZ + dz, chunkMap, seen, batch);
                     }
                 }
             }
@@ -193,6 +191,42 @@ public final class PrefetchManager {
                 client.submitPrefetchBatch(ctx.worldCtxId(), batch);
             }
         }
+    }
+
+    private void tryAddPrefetchCandidate(
+            int worldCtxId,
+            int cx,
+            int cz,
+            ChunkMap chunkMap,
+            Set<Long> seen,
+            List<PlaneAClient.ChunkGenItem> batch
+    ) {
+        long chunkLong = ChunkPos.asLong(cx, cz);
+        if (!seen.add(chunkLong)) {
+            return;
+        }
+        PrefetchKey key = new PrefetchKey(worldCtxId, chunkLong);
+        if (cache.getIfPresent(key) != null || recentlySubmitted.getIfPresent(key) != null) {
+            return;
+        }
+        // Skip chunks that have already reached or passed ChunkStatus.NOISE (including FULL chunks),
+        // while proactively prefetching queued chunks still in EMPTY/STRUCTURES/BIOMES on the JVM!
+        ChunkHolder holder = chunkMap.getUpdatingChunkIfPresent(chunkLong);
+        if (holder == null) {
+            holder = chunkMap.getVisibleChunkIfPresent(chunkLong);
+        }
+        if (holder != null) {
+            ChunkStatus latest = holder.getLatestStatus();
+            if (latest != null && latest.isOrAfter(ChunkStatus.NOISE)) {
+                return;
+            }
+        }
+        // Skip chunks already persisted on disk
+        if (chunkMap.isOldChunkAround(new ChunkPos(cx, cz), 0)) {
+            return;
+        }
+        recentlySubmitted.put(key, Boolean.TRUE);
+        batch.add(new PlaneAClient.ChunkGenItem(cx, cz, null));
     }
 
     public void onPlayerLogout(UUID playerId) {

@@ -10,5 +10,5 @@ pub use density::{
     DensityNode, IrError, NodeId, NoiseParameters, NoiseRouterIr, SplineNode, SplinePoint,
     WeirdRarityType,
 };
-pub use optimizer::{compile_router, CacheHint, CompiledProgram, CompiledRouter, Op};
+pub use optimizer::{compile_router, CacheHint, CellFastPath, CompiledProgram, CompiledRouter, Op};
 pub use surface::{CaveSurface, SurfaceCondition, SurfaceRule, VerticalAnchor};

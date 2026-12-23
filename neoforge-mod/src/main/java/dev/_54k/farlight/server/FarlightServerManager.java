@@ -316,13 +316,10 @@ public final class FarlightServerManager {
             return CompletableFuture.completedFuture(chunk);
         }
 
-        // 2. Collect NoiseOnly biome array (4x4x4 quart grid, 1536 cells) when in NOISE_ONLY mode
-        int[] biomes = ctx.mode() == WorldOffloadMode.NOISE_ONLY
-                ? extractQuartBiomes(chunk, ctx.palette())
-                : null;
-
+        // 2. In NoiseOnly mode Rust evaluates pure 3D noise + aquifers without biomes (JVM preserves
+        //    TerraBlender biomes & SurfaceRules), so skip extracting/compressing 1,536 quart biomes.
         // 3. Submit Immediate request on Plane A
-        return client.requestImmediateChunk(ctx.worldCtxId(), pos.x, pos.z, biomes)
+        return client.requestImmediateChunk(ctx.worldCtxId(), pos.x, pos.z, null)
                 .thenApply(payload -> {
                     applyChunkPayload(ctx, chunk, payload);
                     return chunk;
