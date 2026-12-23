@@ -132,9 +132,12 @@ impl PerlinNoise {
         sum
     }
 
+    /// Returns octave noise matching vanilla `PerlinNoise.getOctaveNoise(int octave)`:
+    /// `noiseLevels[noiseLevels.length - 1 - octave]`.
     #[inline]
     pub fn get_octave(&self, idx: usize) -> Option<&ImprovedNoise> {
-        self.noise_levels.get(idx).and_then(|o| o.as_ref())
+        let rev = self.noise_levels.len().checked_sub(1 + idx)?;
+        self.noise_levels.get(rev).and_then(|o| o.as_ref())
     }
 }
 
@@ -437,7 +440,8 @@ impl EndIslandDensity {
             for p in -12..=12 {
                 let q = (k + o) as i64;
                 let r = (l + p) as i64;
-                if q * q + r * r > 4096 && self.island_noise.get_value_2d(q as f64, r as f64) < -0.9
+                if q * q + r * r > 4096
+                    && self.island_noise.get_value_2d(q as f64, r as f64) < (-0.9_f32) as f64
                 {
                     let g = ((q.abs() as f32) * 3439.0f32 + (r.abs() as f32) * 147.0f32) % 13.0f32
                         + 9.0f32;
@@ -481,5 +485,26 @@ mod tests {
             }
         }
         assert!(found_outer_island, "expected outer End islands beyond 1024 blocks");
+    }
+
+    #[test]
+    fn perlin_get_octave_matches_vanilla_reversed_index_order() {
+        let mut rng = LegacyRandomSource::new(42);
+        let amps = [1.0; 16];
+        let perlin = PerlinNoise::create(&mut rng, -15, &amps, None);
+        // Vanilla getOctaveNoise(0) returns noiseLevels[15] (octave 0),
+        // and getOctaveNoise(15) returns noiseLevels[0] (octave -15).
+        assert_eq!(
+            perlin.get_octave(0).unwrap().xo,
+            perlin.noise_levels[15].as_ref().unwrap().xo
+        );
+        assert_eq!(
+            perlin.get_octave(15).unwrap().xo,
+            perlin.noise_levels[0].as_ref().unwrap().xo
+        );
+        assert_ne!(
+            perlin.get_octave(0).unwrap().xo,
+            perlin.get_octave(15).unwrap().xo
+        );
     }
 }

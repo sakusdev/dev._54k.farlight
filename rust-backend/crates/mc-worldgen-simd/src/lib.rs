@@ -12,7 +12,7 @@ pub mod evaluator;
 pub mod noise;
 pub mod perlin;
 
-pub use aquifer::{Aquifer, DisabledAquifer, FluidStatus, NoiseBasedAquifer};
+pub use aquifer::{AquiferSampler, DisabledAquifer, FluidStatus, NoiseBasedAquifer, WAY_BELOW_MIN_Y};
 pub use evaluator::{GeneratedChunk, NoiseChunkEvaluator, WorldGenConfig};
 pub use noise::ImprovedNoise;
 pub use perlin::{BlendedNoise, NormalNoise, PerlinNoise};

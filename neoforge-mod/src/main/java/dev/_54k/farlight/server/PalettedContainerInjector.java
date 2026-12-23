@@ -20,7 +20,9 @@ import net.minecraft.world.level.chunk.PalettedContainerRO;
 import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Zero-copy injector that populates {@link LevelChunkSection} block states, biome containers,
@@ -66,15 +68,30 @@ public final class PalettedContainerInjector {
             }
         }
 
-        // Inject precomputed Worldgen heightmaps directly via Heightmap.setRawData
-        long[] hmSurface = payload.heightmapWorldSurfaceWg();
-        if (hmSurface != null && hmSurface.length > 0) {
-            chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE_WG).setRawData(chunk, Heightmap.Types.WORLD_SURFACE_WG, hmSurface);
+        // Inject precomputed Worldgen heightmaps directly via Heightmap.setRawData when bit-widths match,
+        // or cleanly prime them without warning spam when dimension height != noise height (e.g. Nether/End 256 vs 128).
+        Set<Heightmap.Types> toPrime = EnumSet.noneOf(Heightmap.Types.class);
+        applyOrMarkHeightmap(chunk, Heightmap.Types.WORLD_SURFACE_WG, payload.heightmapWorldSurfaceWg(), toPrime);
+        applyOrMarkHeightmap(chunk, Heightmap.Types.OCEAN_FLOOR_WG, payload.heightmapOceanFloorWg(), toPrime);
+        if (!toPrime.isEmpty()) {
+            Heightmap.primeHeightmaps(chunk, toPrime);
         }
+    }
 
-        long[] hmOcean = payload.heightmapOceanFloorWg();
-        if (hmOcean != null && hmOcean.length > 0) {
-            chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.OCEAN_FLOOR_WG).setRawData(chunk, Heightmap.Types.OCEAN_FLOOR_WG, hmOcean);
+    private static void applyOrMarkHeightmap(
+            ChunkAccess chunk,
+            Heightmap.Types type,
+            long[] rawData,
+            Set<Heightmap.Types> toPrime
+    ) {
+        if (rawData == null || rawData.length == 0) {
+            return;
+        }
+        Heightmap hm = chunk.getOrCreateHeightmapUnprimed(type);
+        if (hm.getRawData().length == rawData.length) {
+            hm.setRawData(chunk, type, rawData);
+        } else {
+            toPrime.add(type);
         }
     }
 

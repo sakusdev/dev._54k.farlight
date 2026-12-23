@@ -8,6 +8,8 @@ import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.blending.Blender;
+import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.TerrainAdjustment;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -47,6 +49,12 @@ public abstract class NoiseBasedChunkGeneratorMixin {
             return;
         }
 
+        // Preserve exact vanilla chunk blending and structure terrain adaptation (Beardifier)
+        // for villages, pillager outposts, ancient cities, mansions, trial chambers, etc.
+        if (blender != Blender.empty() || hasTerrainAdaptingStructure(chunk)) {
+            return;
+        }
+
         NoiseBasedChunkGenerator self = (NoiseBasedChunkGenerator) (Object) this;
         CompletableFuture<ChunkAccess> offloaded = FarlightServerManager.getInstance()
                 .tryOffloadFillFromNoise(self, chunk);
@@ -82,5 +90,15 @@ public abstract class NoiseBasedChunkGeneratorMixin {
         if (ctx != null && ctx.consumeFullOffloadCompleted(chunk.getPos().toLong())) {
             ci.cancel();
         }
+    }
+
+    @Unique
+    private static boolean hasTerrainAdaptingStructure(ChunkAccess chunk) {
+        for (Structure structure : chunk.getAllReferences().keySet()) {
+            if (structure.terrainAdaptation() != TerrainAdjustment.NONE) {
+                return true;
+            }
+        }
+        return false;
     }
 }

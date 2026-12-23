@@ -1,9 +1,12 @@
 //! SoA batch SIMD `NoiseChunkEvaluator` generating `16 x height x 16` block states,
 //! optional `4 x (height/4) x 4` quart biomes, and applying declarative `SurfaceRules`.
 
+use std::collections::HashMap;
+
 use mc_biome::{BiomeSource, TargetPoint};
 use mc_rng::{
-    clamped_map, lerp3, AnyPositionalFactory, PositionalRandomFactory, RandomSource,
+    clamped_map, floor_div, lerp3, AnyPositionalFactory, AnyRandom, LegacyRandomSource,
+    PositionalRandomFactory, RandomSource,
 };
 use mc_worldgen_ir::{
     compile_router, CaveSurface, CompiledRouter, IrError, NoiseRouterIr, Op, SplineNode,
@@ -11,7 +14,7 @@ use mc_worldgen_ir::{
 };
 use wide::f64x4;
 
-use crate::aquifer::{Aquifer, DisabledAquifer, NoiseBasedAquifer};
+use crate::aquifer::{AquiferSampler, DisabledAquifer, NoiseBasedAquifer};
 use crate::perlin::{BlendedNoise, EndIslandDensity, NormalNoise};
 
 /// Dimension-level generation settings synced from `RegisterWorldContext`.
@@ -72,6 +75,7 @@ pub struct NoiseChunkEvaluator {
     surface_rule: Option<SurfaceRule>,
     biome_source: Option<BiomeSource>,
     positional_random: AnyPositionalFactory,
+    aquifer_random: AnyPositionalFactory,
     surface_depth_noise: NormalNoise,
     end_islands: EndIslandDensity,
 }
@@ -86,6 +90,10 @@ impl NoiseChunkEvaluator {
         let router = compile_router(router_ir)?;
         let positional_random =
             AnyPositionalFactory::from_world_seed(config.seed, config.use_legacy_random);
+        // Vanilla RandomState: aquiferRandom = this.random.fromHashOf("minecraft:aquifer").forkPositional()
+        let aquifer_random = positional_random
+            .from_hash_of("minecraft:aquifer")
+            .fork_positional();
 
         let mut noises = Vec::with_capacity(router_ir.noises.len());
         for (name, params) in &router_ir.noises {
@@ -102,7 +110,14 @@ impl NoiseChunkEvaluator {
                     y_factor,
                     smear_scale_multiplier,
                 } => {
-                    let mut rng = positional_random.from_hash_of("minecraft:terrain");
+                    // Vanilla RandomState: legacy random (Nether/End) seeds BlendedNoise with
+                    // `new LegacyRandomSource(worldSeed)`; modern (Overworld) uses
+                    // `this.random.fromHashOf("minecraft:terrain")`.
+                    let mut rng = if config.use_legacy_random {
+                        AnyRandom::Legacy(LegacyRandomSource::new(config.seed))
+                    } else {
+                        positional_random.from_hash_of("minecraft:terrain")
+                    };
                     blended_noises.push(Some(BlendedNoise::new(
                         &mut rng,
                         xz_scale,
@@ -132,12 +147,226 @@ impl NoiseChunkEvaluator {
             surface_rule,
             biome_source,
             positional_random,
+            aquifer_random,
             surface_depth_noise,
             end_islands,
         })
     }
 
-    /// Evaluates the compiled bytecode program at 4 world coordinates simultaneously via `f64x4`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn eval_inst_4x(
+        &self,
+        i: usize,
+        xs: [i32; 4],
+        ys: [i32; 4],
+        zs: [i32; 4],
+        vx: f64x4,
+        vy: f64x4,
+        vz: f64x4,
+        regs: &mut [f64x4],
+    ) {
+        let inst = &self.router.program.instructions[i];
+        regs[i] = match &inst.op {
+            Op::Constant(c) => f64x4::splat(*c),
+            Op::Noise {
+                noise_idx,
+                xz_scale,
+                y_scale,
+            } => {
+                let n = &self.noises[*noise_idx as usize];
+                n.get_value_4x(
+                    vx * f64x4::splat(*xz_scale),
+                    vy * f64x4::splat(*y_scale),
+                    vz * f64x4::splat(*xz_scale),
+                )
+            }
+            Op::ShiftedNoise {
+                shift_x,
+                shift_y,
+                shift_z,
+                xz_scale,
+                y_scale,
+                noise_idx,
+            } => {
+                let n = &self.noises[*noise_idx as usize];
+                let sx = vx * f64x4::splat(*xz_scale) + regs[*shift_x as usize];
+                let sy = vy * f64x4::splat(*y_scale) + regs[*shift_y as usize];
+                let sz = vz * f64x4::splat(*xz_scale) + regs[*shift_z as usize];
+                n.get_value_4x(sx, sy, sz)
+            }
+            Op::ShiftA { noise_idx } => {
+                let n = &self.noises[*noise_idx as usize];
+                let q = f64x4::splat(0.25);
+                n.get_value_4x(vx * q, f64x4::splat(0.0), vz * q) * f64x4::splat(4.0)
+            }
+            Op::ShiftB { noise_idx } => {
+                let n = &self.noises[*noise_idx as usize];
+                let q = f64x4::splat(0.25);
+                n.get_value_4x(vz * q, vx * q, f64x4::splat(0.0)) * f64x4::splat(4.0)
+            }
+            Op::Shift { noise_idx } => {
+                let n = &self.noises[*noise_idx as usize];
+                let q = f64x4::splat(0.25);
+                n.get_value_4x(vx * q, vy * q, vz * q) * f64x4::splat(4.0)
+            }
+            Op::Add(a, b) => regs[*a as usize] + regs[*b as usize],
+            Op::Mul(a, b) => regs[*a as usize] * regs[*b as usize],
+            Op::Min(a, b) => regs[*a as usize].min(regs[*b as usize]),
+            Op::Max(a, b) => regs[*a as usize].max(regs[*b as usize]),
+            Op::Clamp { input, min, max } => regs[*input as usize]
+                .max(f64x4::splat(*min))
+                .min(f64x4::splat(*max)),
+            Op::Abs(a) => regs[*a as usize].abs(),
+            Op::Square(a) => {
+                let v = regs[*a as usize];
+                v * v
+            }
+            Op::Cube(a) => {
+                let v = regs[*a as usize];
+                v * v * v
+            }
+            Op::HalfNegative(a) => {
+                let arr = regs[*a as usize].to_array();
+                f64x4::new([
+                    if arr[0] > 0.0 { arr[0] } else { arr[0] * 0.5 },
+                    if arr[1] > 0.0 { arr[1] } else { arr[1] * 0.5 },
+                    if arr[2] > 0.0 { arr[2] } else { arr[2] * 0.5 },
+                    if arr[3] > 0.0 { arr[3] } else { arr[3] * 0.5 },
+                ])
+            }
+            Op::QuarterNegative(a) => {
+                let arr = regs[*a as usize].to_array();
+                f64x4::new([
+                    if arr[0] > 0.0 { arr[0] } else { arr[0] * 0.25 },
+                    if arr[1] > 0.0 { arr[1] } else { arr[1] * 0.25 },
+                    if arr[2] > 0.0 { arr[2] } else { arr[2] * 0.25 },
+                    if arr[3] > 0.0 { arr[3] } else { arr[3] * 0.25 },
+                ])
+            }
+            Op::Squeeze(a) => {
+                let c = regs[*a as usize]
+                    .max(f64x4::splat(-1.0))
+                    .min(f64x4::splat(1.0));
+                c / f64x4::splat(2.0) - (c * c * c) / f64x4::splat(24.0)
+            }
+            Op::YClampedGradient {
+                from_y,
+                to_y,
+                from_value,
+                to_value,
+            } => f64x4::new([
+                clamped_map(
+                    ys[0] as f64,
+                    *from_y as f64,
+                    *to_y as f64,
+                    *from_value,
+                    *to_value,
+                ),
+                clamped_map(
+                    ys[1] as f64,
+                    *from_y as f64,
+                    *to_y as f64,
+                    *from_value,
+                    *to_value,
+                ),
+                clamped_map(
+                    ys[2] as f64,
+                    *from_y as f64,
+                    *to_y as f64,
+                    *from_value,
+                    *to_value,
+                ),
+                clamped_map(
+                    ys[3] as f64,
+                    *from_y as f64,
+                    *to_y as f64,
+                    *from_value,
+                    *to_value,
+                ),
+            ]),
+            Op::WeirdScaledSampler {
+                input,
+                noise_idx,
+                rarity_type,
+            } => {
+                let in_arr = regs[*input as usize].to_array();
+                let scales = f64x4::new([
+                    rarity_type.map(in_arr[0]),
+                    rarity_type.map(in_arr[1]),
+                    rarity_type.map(in_arr[2]),
+                    rarity_type.map(in_arr[3]),
+                ]);
+                let n = &self.noises[*noise_idx as usize];
+                scales * n.get_value_4x(vx / scales, vy / scales, vz / scales).abs()
+            }
+            Op::RangeChoice {
+                input,
+                min_inclusive,
+                max_exclusive,
+                when_in_range,
+                when_out_of_range,
+            } => {
+                let inp = regs[*input as usize].to_array();
+                let a = regs[*when_in_range as usize].to_array();
+                let b = regs[*when_out_of_range as usize].to_array();
+                let mut out = [0.0; 4];
+                for l in 0..4 {
+                    out[l] = if inp[l] >= *min_inclusive && inp[l] < *max_exclusive {
+                        a[l]
+                    } else {
+                        b[l]
+                    };
+                }
+                f64x4::new(out)
+            }
+            Op::Spline(sp) => {
+                let mut out = [0.0; 4];
+                for (l, slot) in out.iter_mut().enumerate() {
+                    *slot = eval_spline_lane(sp, regs, l) as f64;
+                }
+                f64x4::new(out)
+            }
+            Op::BlendedNoise { .. } => {
+                let bn = self.blended_noises[i].as_ref().unwrap();
+                f64x4::new([
+                    bn.compute(xs[0], ys[0], zs[0]),
+                    bn.compute(xs[1], ys[1], zs[1]),
+                    bn.compute(xs[2], ys[2], zs[2]),
+                    bn.compute(xs[3], ys[3], zs[3]),
+                ])
+            }
+            Op::EndIslands => f64x4::new([
+                self.end_islands.compute(xs[0], zs[0]),
+                self.end_islands.compute(xs[1], zs[1]),
+                self.end_islands.compute(xs[2], zs[2]),
+                self.end_islands.compute(xs[3], zs[3]),
+            ]),
+            Op::BlendAlpha => f64x4::splat(1.0),
+            Op::BlendOffset => f64x4::splat(0.0),
+            Op::BlendDensity(a) | Op::Interpolated(a) => regs[*a as usize],
+        };
+    }
+
+    /// Evaluates a selected subset of bytecode instructions (in topological order) at 4 coordinates.
+    #[inline]
+    pub fn eval_ops_4x(
+        &self,
+        ops: &[u32],
+        xs: [i32; 4],
+        ys: [i32; 4],
+        zs: [i32; 4],
+        regs: &mut [f64x4],
+    ) {
+        let vx = f64x4::new([xs[0] as f64, xs[1] as f64, xs[2] as f64, xs[3] as f64]);
+        let vy = f64x4::new([ys[0] as f64, ys[1] as f64, ys[2] as f64, ys[3] as f64]);
+        let vz = f64x4::new([zs[0] as f64, zs[1] as f64, zs[2] as f64, zs[3] as f64]);
+        for &r in ops {
+            self.eval_inst_4x(r as usize, xs, ys, zs, vx, vy, vz, regs);
+        }
+    }
+
+    /// Evaluates the full compiled bytecode program at 4 world coordinates simultaneously via `f64x4`.
     pub fn eval_program_4x(
         &self,
         xs: [i32; 4],
@@ -148,22 +377,31 @@ impl NoiseChunkEvaluator {
         let vx = f64x4::new([xs[0] as f64, xs[1] as f64, xs[2] as f64, xs[3] as f64]);
         let vy = f64x4::new([ys[0] as f64, ys[1] as f64, ys[2] as f64, ys[3] as f64]);
         let vz = f64x4::new([zs[0] as f64, zs[1] as f64, zs[2] as f64, zs[3] as f64]);
+        for i in 0..self.router.program.instructions.len() {
+            self.eval_inst_4x(i, xs, ys, zs, vx, vy, vz, regs);
+        }
+    }
 
-        for (i, inst) in self.router.program.instructions.iter().enumerate() {
+    /// Evaluates a selected subset of instructions at a single scalar coordinate `(x, y, z)`.
+    #[inline]
+    fn eval_ops_scalar(&self, ops: &[u32], x: i32, y: i32, z: i32, regs: &mut [f64]) {
+        let fx = x as f64;
+        let fy = y as f64;
+        let fz = z as f64;
+        for &r in ops {
+            let i = r as usize;
+            let inst = &self.router.program.instructions[i];
             regs[i] = match &inst.op {
-                Op::Constant(c) => f64x4::splat(*c),
+                Op::Constant(c) => *c,
                 Op::Noise {
                     noise_idx,
                     xz_scale,
                     y_scale,
-                } => {
-                    let n = &self.noises[*noise_idx as usize];
-                    n.get_value_4x(
-                        vx * f64x4::splat(*xz_scale),
-                        vy * f64x4::splat(*y_scale),
-                        vz * f64x4::splat(*xz_scale),
-                    )
-                }
+                } => self.noises[*noise_idx as usize].get_value(
+                    fx * *xz_scale,
+                    fy * *y_scale,
+                    fz * *xz_scale,
+                ),
                 Op::ShiftedNoise {
                     shift_x,
                     shift_y,
@@ -171,35 +409,26 @@ impl NoiseChunkEvaluator {
                     xz_scale,
                     y_scale,
                     noise_idx,
-                } => {
-                    let n = &self.noises[*noise_idx as usize];
-                    let sx = vx * f64x4::splat(*xz_scale) + regs[*shift_x as usize];
-                    let sy = vy * f64x4::splat(*y_scale) + regs[*shift_y as usize];
-                    let sz = vz * f64x4::splat(*xz_scale) + regs[*shift_z as usize];
-                    n.get_value_4x(sx, sy, sz)
-                }
+                } => self.noises[*noise_idx as usize].get_value(
+                    fx * *xz_scale + regs[*shift_x as usize],
+                    fy * *y_scale + regs[*shift_y as usize],
+                    fz * *xz_scale + regs[*shift_z as usize],
+                ),
                 Op::ShiftA { noise_idx } => {
-                    let n = &self.noises[*noise_idx as usize];
-                    let q = f64x4::splat(0.25);
-                    n.get_value_4x(vx * q, f64x4::splat(0.0), vz * q) * f64x4::splat(4.0)
+                    self.noises[*noise_idx as usize].get_value(fx * 0.25, 0.0, fz * 0.25) * 4.0
                 }
                 Op::ShiftB { noise_idx } => {
-                    let n = &self.noises[*noise_idx as usize];
-                    let q = f64x4::splat(0.25);
-                    n.get_value_4x(vz * q, vx * q, f64x4::splat(0.0)) * f64x4::splat(4.0)
+                    self.noises[*noise_idx as usize].get_value(fz * 0.25, fx * 0.25, 0.0) * 4.0
                 }
                 Op::Shift { noise_idx } => {
-                    let n = &self.noises[*noise_idx as usize];
-                    let q = f64x4::splat(0.25);
-                    n.get_value_4x(vx * q, vy * q, vz * q) * f64x4::splat(4.0)
+                    self.noises[*noise_idx as usize].get_value(fx * 0.25, fy * 0.25, fz * 0.25)
+                        * 4.0
                 }
                 Op::Add(a, b) => regs[*a as usize] + regs[*b as usize],
                 Op::Mul(a, b) => regs[*a as usize] * regs[*b as usize],
                 Op::Min(a, b) => regs[*a as usize].min(regs[*b as usize]),
                 Op::Max(a, b) => regs[*a as usize].max(regs[*b as usize]),
-                Op::Clamp { input, min, max } => {
-                    regs[*input as usize].max(f64x4::splat(*min)).min(f64x4::splat(*max))
-                }
+                Op::Clamp { input, min, max } => regs[*input as usize].clamp(*min, *max),
                 Op::Abs(a) => regs[*a as usize].abs(),
                 Op::Square(a) => {
                     let v = regs[*a as usize];
@@ -210,54 +439,41 @@ impl NoiseChunkEvaluator {
                     v * v * v
                 }
                 Op::HalfNegative(a) => {
-                    let arr = regs[*a as usize].to_array();
-                    f64x4::new([
-                        if arr[0] > 0.0 { arr[0] } else { arr[0] * 0.5 },
-                        if arr[1] > 0.0 { arr[1] } else { arr[1] * 0.5 },
-                        if arr[2] > 0.0 { arr[2] } else { arr[2] * 0.5 },
-                        if arr[3] > 0.0 { arr[3] } else { arr[3] * 0.5 },
-                    ])
+                    let v = regs[*a as usize];
+                    if v > 0.0 {
+                        v
+                    } else {
+                        v * 0.5
+                    }
                 }
                 Op::QuarterNegative(a) => {
-                    let arr = regs[*a as usize].to_array();
-                    f64x4::new([
-                        if arr[0] > 0.0 { arr[0] } else { arr[0] * 0.25 },
-                        if arr[1] > 0.0 { arr[1] } else { arr[1] * 0.25 },
-                        if arr[2] > 0.0 { arr[2] } else { arr[2] * 0.25 },
-                        if arr[3] > 0.0 { arr[3] } else { arr[3] * 0.25 },
-                    ])
+                    let v = regs[*a as usize];
+                    if v > 0.0 {
+                        v
+                    } else {
+                        v * 0.25
+                    }
                 }
                 Op::Squeeze(a) => {
-                    let c = regs[*a as usize]
-                        .max(f64x4::splat(-1.0))
-                        .min(f64x4::splat(1.0));
-                    c / f64x4::splat(2.0) - (c * c * c) / f64x4::splat(24.0)
+                    let c = regs[*a as usize].clamp(-1.0, 1.0);
+                    c / 2.0 - (c * c * c) / 24.0
                 }
                 Op::YClampedGradient {
                     from_y,
                     to_y,
                     from_value,
                     to_value,
-                } => f64x4::new([
-                    clamped_map(ys[0] as f64, *from_y as f64, *to_y as f64, *from_value, *to_value),
-                    clamped_map(ys[1] as f64, *from_y as f64, *to_y as f64, *from_value, *to_value),
-                    clamped_map(ys[2] as f64, *from_y as f64, *to_y as f64, *from_value, *to_value),
-                    clamped_map(ys[3] as f64, *from_y as f64, *to_y as f64, *from_value, *to_value),
-                ]),
+                } => clamped_map(fy, *from_y as f64, *to_y as f64, *from_value, *to_value),
                 Op::WeirdScaledSampler {
                     input,
                     noise_idx,
                     rarity_type,
                 } => {
-                    let in_arr = regs[*input as usize].to_array();
-                    let scales = f64x4::new([
-                        rarity_type.map(in_arr[0]),
-                        rarity_type.map(in_arr[1]),
-                        rarity_type.map(in_arr[2]),
-                        rarity_type.map(in_arr[3]),
-                    ]);
-                    let n = &self.noises[*noise_idx as usize];
-                    scales * n.get_value_4x(vx / scales, vy / scales, vz / scales).abs()
+                    let scale = rarity_type.map(regs[*input as usize]);
+                    scale
+                        * self.noises[*noise_idx as usize]
+                            .get_value(fx / scale, fy / scale, fz / scale)
+                            .abs()
                 }
                 Op::RangeChoice {
                     input,
@@ -266,49 +482,442 @@ impl NoiseChunkEvaluator {
                     when_in_range,
                     when_out_of_range,
                 } => {
-                    let inp = regs[*input as usize].to_array();
-                    let a = regs[*when_in_range as usize].to_array();
-                    let b = regs[*when_out_of_range as usize].to_array();
-                    let mut out = [0.0; 4];
-                    for l in 0..4 {
-                        out[l] = if inp[l] >= *min_inclusive && inp[l] < *max_exclusive {
-                            a[l]
-                        } else {
-                            b[l]
-                        };
+                    let v = regs[*input as usize];
+                    if v >= *min_inclusive && v < *max_exclusive {
+                        regs[*when_in_range as usize]
+                    } else {
+                        regs[*when_out_of_range as usize]
                     }
-                    f64x4::new(out)
                 }
-                Op::Spline(sp) => {
-                    let mut out = [0.0; 4];
-                    for (l, slot) in out.iter_mut().enumerate() {
-                        *slot = eval_spline_lane(sp, regs, l) as f64;
-                    }
-                    f64x4::new(out)
-                }
-                Op::BlendedNoise { .. } => {
-                    let bn = self.blended_noises[i].as_ref().unwrap();
-                    f64x4::new([
-                        bn.compute(xs[0], ys[0], zs[0]),
-                        bn.compute(xs[1], ys[1], zs[1]),
-                        bn.compute(xs[2], ys[2], zs[2]),
-                        bn.compute(xs[3], ys[3], zs[3]),
-                    ])
-                }
-                Op::EndIslands => f64x4::new([
-                    self.end_islands.compute(xs[0], zs[0]),
-                    self.end_islands.compute(xs[1], zs[1]),
-                    self.end_islands.compute(xs[2], zs[2]),
-                    self.end_islands.compute(xs[3], zs[3]),
-                ]),
-                Op::BlendAlpha => f64x4::splat(1.0),
-                Op::BlendOffset => f64x4::splat(0.0),
-                Op::BlendDensity(a) => regs[*a as usize],
+                Op::Spline(sp) => eval_spline_scalar(sp, regs) as f64,
+                Op::BlendedNoise { .. } => self.blended_noises[i].as_ref().unwrap().compute(x, y, z),
+                Op::EndIslands => self.end_islands.compute(x, z),
+                Op::BlendAlpha => 1.0,
+                Op::BlendOffset => 0.0,
+                Op::BlendDensity(a) | Op::Interpolated(a) => regs[*a as usize],
             };
         }
     }
 
-    /// Generates terrain blocks (NOISE + AQUIFER + SURFACE) and biomes for `(chunk_x, chunk_z)`.
+    /// Demand-driven per-block evaluator for post-`Interpolated` operations (e.g. `mul(0.64)`,
+    /// `squeeze`, `noodle` `range_choice`/`min`). Trilinearly interpolates every `Op::Interpolated`
+    /// boundary from its precomputed cell-corner grid and short-circuits untaken `RangeChoice`
+    /// branches (~95% of blocks skip noodle thickness/ridge interpolation).
+    #[allow(clippy::too_many_arguments)]
+    fn eval_post_interp_scalar(
+        &self,
+        reg: u32,
+        wx: i32,
+        wy: i32,
+        wz: i32,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        corners: &[usize; 8],
+        interp_grids: &[Vec<f64>],
+        cache_vals: &mut [f64],
+        cache_stamps: &mut [u32],
+        stamp: u32,
+    ) -> f64 {
+        let idx = reg as usize;
+        if cache_stamps[idx] == stamp {
+            return cache_vals[idx];
+        }
+
+        let val = if let Some(slot) = self.router.interp_slot_of_reg[idx] {
+            let g = &interp_grids[slot];
+            lerp3(
+                dx,
+                dy,
+                dz,
+                g[corners[0]],
+                g[corners[1]],
+                g[corners[2]],
+                g[corners[3]],
+                g[corners[4]],
+                g[corners[5]],
+                g[corners[6]],
+                g[corners[7]],
+            )
+        } else {
+            let inst = &self.router.program.instructions[idx];
+            match &inst.op {
+                Op::Constant(c) => *c,
+                Op::BlendAlpha => 1.0,
+                Op::BlendOffset => 0.0,
+                Op::Add(a, b) => {
+                    let va = self.eval_post_interp_scalar(
+                        *a, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    let vb = self.eval_post_interp_scalar(
+                        *b, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    va + vb
+                }
+                Op::Mul(a, b) => {
+                    let va = self.eval_post_interp_scalar(
+                        *a, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    let vb = self.eval_post_interp_scalar(
+                        *b, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    va * vb
+                }
+                Op::Min(a, b) => {
+                    let va = self.eval_post_interp_scalar(
+                        *a, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    let vb = self.eval_post_interp_scalar(
+                        *b, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    va.min(vb)
+                }
+                Op::Max(a, b) => {
+                    let va = self.eval_post_interp_scalar(
+                        *a, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    let vb = self.eval_post_interp_scalar(
+                        *b, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    va.max(vb)
+                }
+                Op::Clamp { input, min, max } => {
+                    let v = self.eval_post_interp_scalar(
+                        *input, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals,
+                        cache_stamps, stamp,
+                    );
+                    v.clamp(*min, *max)
+                }
+                Op::Abs(a) => self
+                    .eval_post_interp_scalar(
+                        *a, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    )
+                    .abs(),
+                Op::Square(a) => {
+                    let v = self.eval_post_interp_scalar(
+                        *a, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    v * v
+                }
+                Op::Cube(a) => {
+                    let v = self.eval_post_interp_scalar(
+                        *a, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    v * v * v
+                }
+                Op::HalfNegative(a) => {
+                    let v = self.eval_post_interp_scalar(
+                        *a, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    if v > 0.0 {
+                        v
+                    } else {
+                        v * 0.5
+                    }
+                }
+                Op::QuarterNegative(a) => {
+                    let v = self.eval_post_interp_scalar(
+                        *a, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                        stamp,
+                    );
+                    if v > 0.0 {
+                        v
+                    } else {
+                        v * 0.25
+                    }
+                }
+                Op::Squeeze(a) => {
+                    let c = self
+                        .eval_post_interp_scalar(
+                            *a, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals,
+                            cache_stamps, stamp,
+                        )
+                        .clamp(-1.0, 1.0);
+                    c / 2.0 - (c * c * c) / 24.0
+                }
+                Op::RangeChoice {
+                    input,
+                    min_inclusive,
+                    max_exclusive,
+                    when_in_range,
+                    when_out_of_range,
+                } => {
+                    let v = self.eval_post_interp_scalar(
+                        *input, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals,
+                        cache_stamps, stamp,
+                    );
+                    if v >= *min_inclusive && v < *max_exclusive {
+                        self.eval_post_interp_scalar(
+                            *when_in_range,
+                            wx,
+                            wy,
+                            wz,
+                            dx,
+                            dy,
+                            dz,
+                            corners,
+                            interp_grids,
+                            cache_vals,
+                            cache_stamps,
+                            stamp,
+                        )
+                    } else {
+                        self.eval_post_interp_scalar(
+                            *when_out_of_range,
+                            wx,
+                            wy,
+                            wz,
+                            dx,
+                            dy,
+                            dz,
+                            corners,
+                            interp_grids,
+                            cache_vals,
+                            cache_stamps,
+                            stamp,
+                        )
+                    }
+                }
+                Op::YClampedGradient {
+                    from_y,
+                    to_y,
+                    from_value,
+                    to_value,
+                } => clamped_map(
+                    wy as f64,
+                    *from_y as f64,
+                    *to_y as f64,
+                    *from_value,
+                    *to_value,
+                ),
+                Op::BlendDensity(a) | Op::Interpolated(a) => self.eval_post_interp_scalar(
+                    *a, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                    stamp,
+                ),
+                Op::Noise {
+                    noise_idx,
+                    xz_scale,
+                    y_scale,
+                } => self.noises[*noise_idx as usize].get_value(
+                    (wx as f64) * *xz_scale,
+                    (wy as f64) * *y_scale,
+                    (wz as f64) * *xz_scale,
+                ),
+                Op::ShiftedNoise {
+                    shift_x,
+                    shift_y,
+                    shift_z,
+                    xz_scale,
+                    y_scale,
+                    noise_idx,
+                } => {
+                    let sx = (wx as f64) * *xz_scale
+                        + self.eval_post_interp_scalar(
+                            *shift_x, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals,
+                            cache_stamps, stamp,
+                        );
+                    let sy = (wy as f64) * *y_scale
+                        + self.eval_post_interp_scalar(
+                            *shift_y, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals,
+                            cache_stamps, stamp,
+                        );
+                    let sz = (wz as f64) * *xz_scale
+                        + self.eval_post_interp_scalar(
+                            *shift_z, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals,
+                            cache_stamps, stamp,
+                        );
+                    self.noises[*noise_idx as usize].get_value(sx, sy, sz)
+                }
+                Op::ShiftA { noise_idx } => {
+                    self.noises[*noise_idx as usize].get_value(
+                        (wx as f64) * 0.25,
+                        0.0,
+                        (wz as f64) * 0.25,
+                    ) * 4.0
+                }
+                Op::ShiftB { noise_idx } => {
+                    self.noises[*noise_idx as usize].get_value(
+                        (wz as f64) * 0.25,
+                        (wx as f64) * 0.25,
+                        0.0,
+                    ) * 4.0
+                }
+                Op::Shift { noise_idx } => {
+                    self.noises[*noise_idx as usize].get_value(
+                        (wx as f64) * 0.25,
+                        (wy as f64) * 0.25,
+                        (wz as f64) * 0.25,
+                    ) * 4.0
+                }
+                Op::WeirdScaledSampler {
+                    input,
+                    noise_idx,
+                    rarity_type,
+                } => {
+                    let inp = self.eval_post_interp_scalar(
+                        *input, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals,
+                        cache_stamps, stamp,
+                    );
+                    let scale = rarity_type.map(inp);
+                    scale
+                        * self.noises[*noise_idx as usize]
+                            .get_value(
+                                (wx as f64) / scale,
+                                (wy as f64) / scale,
+                                (wz as f64) / scale,
+                            )
+                            .abs()
+                }
+                Op::Spline(sp) => self.eval_post_interp_spline(
+                    sp, wx, wy, wz, dx, dy, dz, corners, interp_grids, cache_vals, cache_stamps,
+                    stamp,
+                ) as f64,
+                Op::BlendedNoise { .. } => {
+                    self.blended_noises[idx].as_ref().unwrap().compute(wx, wy, wz)
+                }
+                Op::EndIslands => self.end_islands.compute(wx, wz),
+            }
+        };
+
+        cache_vals[idx] = val;
+        cache_stamps[idx] = stamp;
+        val
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_post_interp_spline(
+        &self,
+        sp: &SplineNode,
+        wx: i32,
+        wy: i32,
+        wz: i32,
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        corners: &[usize; 8],
+        interp_grids: &[Vec<f64>],
+        cache_vals: &mut [f64],
+        cache_stamps: &mut [u32],
+        stamp: u32,
+    ) -> f32 {
+        match sp {
+            SplineNode::Constant(v) => *v,
+            SplineNode::Multipoint { coordinate, points } => {
+                if points.is_empty() {
+                    return 0.0;
+                }
+                let c = self.eval_post_interp_scalar(
+                    *coordinate,
+                    wx,
+                    wy,
+                    wz,
+                    dx,
+                    dy,
+                    dz,
+                    corners,
+                    interp_grids,
+                    cache_vals,
+                    cache_stamps,
+                    stamp,
+                ) as f32;
+                if c <= points[0].location {
+                    let v0 = self.eval_post_interp_spline(
+                        &points[0].value,
+                        wx,
+                        wy,
+                        wz,
+                        dx,
+                        dy,
+                        dz,
+                        corners,
+                        interp_grids,
+                        cache_vals,
+                        cache_stamps,
+                        stamp,
+                    );
+                    return v0 + points[0].derivative * (c - points[0].location);
+                }
+                let last = points.len() - 1;
+                if c >= points[last].location {
+                    let vn = self.eval_post_interp_spline(
+                        &points[last].value,
+                        wx,
+                        wy,
+                        wz,
+                        dx,
+                        dy,
+                        dz,
+                        corners,
+                        interp_grids,
+                        cache_vals,
+                        cache_stamps,
+                        stamp,
+                    );
+                    return vn + points[last].derivative * (c - points[last].location);
+                }
+                let mut lo = 0;
+                let mut hi = last;
+                while lo + 1 < hi {
+                    let mid = (lo + hi) / 2;
+                    if points[mid].location <= c {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let p0 = &points[lo];
+                let p1 = &points[lo + 1];
+                let span = p1.location - p0.location;
+                let t = (c - p0.location) / span;
+                let v0 = self.eval_post_interp_spline(
+                    &p0.value,
+                    wx,
+                    wy,
+                    wz,
+                    dx,
+                    dy,
+                    dz,
+                    corners,
+                    interp_grids,
+                    cache_vals,
+                    cache_stamps,
+                    stamp,
+                );
+                let v1 = self.eval_post_interp_spline(
+                    &p1.value,
+                    wx,
+                    wy,
+                    wz,
+                    dx,
+                    dy,
+                    dz,
+                    corners,
+                    interp_grids,
+                    cache_vals,
+                    cache_stamps,
+                    stamp,
+                );
+                let a = p0.derivative * span - (v1 - v0);
+                let b = -p1.derivative * span + (v1 - v0);
+                let linear = v0 + t * (v1 - v0);
+                linear + t * (1.0 - t) * (a + t * (b - a))
+            }
+        }
+    }
+
+    /// Generates terrain blocks (NOISE + AQUIFER + optional SURFACE) and biomes for `(chunk_x, chunk_z)`.
     ///
     /// If `precomputed_biomes` is `Some`, uses the server-provided 4x4x4 quart biomes (`NoiseOnly` mode).
     pub fn generate_chunk(
@@ -328,65 +937,134 @@ impl NoiseChunkEvaluator {
         let cells_y = height / ch;
         let grid_xz = cells_xz + 1;
         let grid_y = cells_y + 1;
-        let total_grid_pts = grid_xz * grid_y * grid_xz;
+        let col_count = grid_xz * grid_xz;
+        let total_grid_pts = col_count * grid_y;
+        let num_insts = self.router.program.instructions.len();
+        let grid_idx = |cx: usize, cy: usize, cz: usize| (cy * grid_xz + cz) * grid_xz + cx;
 
-        // SoA coordinate buffers for 4-lane SIMD batch evaluation
-        let mut gx_buf = Vec::with_capacity(total_grid_pts);
-        let mut gy_buf = Vec::with_capacity(total_grid_pts);
-        let mut gz_buf = Vec::with_capacity(total_grid_pts);
-        for cy in 0..grid_y {
-            let wy = min_y + (cy * ch) as i32;
+        let mut regs = vec![f64x4::splat(0.0); num_insts];
+
+        // 1. Evaluate all 2D (Y-independent) terrain instructions ONCE per `(cx, cz)` column at `y = 0`
+        //    (7 SIMD batches instead of 307 in Overworld).
+        let num_2d = self.router.terrain_grid_2d.len();
+        let mut col_2d_vals = vec![0.0f64; col_count * num_2d];
+        if num_2d > 0 {
+            let mut col_xs = Vec::with_capacity(col_count);
+            let mut col_zs = Vec::with_capacity(col_count);
             for cz in 0..grid_xz {
                 let wz = base_z + (cz * cw) as i32;
                 for cx in 0..grid_xz {
-                    let wx = base_x + (cx * cw) as i32;
-                    gx_buf.push(wx);
-                    gy_buf.push(wy);
-                    gz_buf.push(wz);
+                    col_xs.push(base_x + (cx * cw) as i32);
+                    col_zs.push(wz);
+                }
+            }
+            let mut c = 0;
+            while c < col_count {
+                let count = (col_count - c).min(4);
+                let mut xs = [0i32; 4];
+                let mut zs = [0i32; 4];
+                for lane in 0..4 {
+                    let src = c + lane.min(count - 1);
+                    xs[lane] = col_xs[src];
+                    zs[lane] = col_zs[src];
+                }
+                self.eval_ops_4x(&self.router.terrain_grid_2d, xs, [0; 4], zs, &mut regs);
+                for (slot, &r) in self.router.terrain_grid_2d.iter().enumerate() {
+                    let arr = regs[r as usize].to_array();
+                    for lane in 0..count {
+                        col_2d_vals[(c + lane) * num_2d + slot] = arr[lane];
+                    }
+                }
+                c += 4;
+            }
+        }
+
+        // 2. Evaluate 3D terrain instructions along each `(cx, cz)` column in 4-Y SIMD steps,
+        //    populating `initial_density_grid` and every `Op::Interpolated` boundary grid.
+        let has_interp = !self.router.interp_nodes.is_empty();
+        let grid_count = if has_interp {
+            self.router.interp_sources.len()
+        } else {
+            1
+        };
+        let mut interp_grids: Vec<Vec<f64>> = (0..grid_count)
+            .map(|_| vec![0.0f64; total_grid_pts])
+            .collect();
+        let mut initial_density_grid = vec![0.0f64; total_grid_pts];
+
+        for cz in 0..grid_xz {
+            let wz = base_z + (cz * cw) as i32;
+            for cx in 0..grid_xz {
+                let wx = base_x + (cx * cw) as i32;
+                let col_idx = cz * grid_xz + cx;
+                let base_2d = col_idx * num_2d;
+                for (slot, &r) in self.router.terrain_grid_2d.iter().enumerate() {
+                    regs[r as usize] = f64x4::splat(col_2d_vals[base_2d + slot]);
+                }
+
+                let xs = [wx; 4];
+                let zs = [wz; 4];
+                let mut cy = 0;
+                while cy < grid_y {
+                    let count = (grid_y - cy).min(4);
+                    let mut ys = [0i32; 4];
+                    for lane in 0..4 {
+                        let y_step = cy + lane.min(count - 1);
+                        ys[lane] = min_y + (y_step * ch) as i32;
+                    }
+                    self.eval_ops_4x(&self.router.terrain_grid_3d, xs, ys, zs, &mut regs);
+
+                    let init_arr =
+                        regs[self.router.initial_density_without_jaggedness as usize].to_array();
+                    for lane in 0..count {
+                        let dst = grid_idx(cx, cy + lane, cz);
+                        initial_density_grid[dst] = init_arr[lane];
+                    }
+
+                    if has_interp {
+                        for (slot, &src_reg) in self.router.interp_sources.iter().enumerate() {
+                            let arr = regs[src_reg as usize].to_array();
+                            let g = &mut interp_grids[slot];
+                            for lane in 0..count {
+                                g[grid_idx(cx, cy + lane, cz)] = arr[lane];
+                            }
+                        }
+                    } else {
+                        let arr = regs[self.router.final_density as usize].to_array();
+                        let g = &mut interp_grids[0];
+                        for lane in 0..count {
+                            g[grid_idx(cx, cy + lane, cz)] = arr[lane];
+                        }
+                    }
+                    cy += 4;
                 }
             }
         }
 
-        let mut density_grid = vec![0.0f64; total_grid_pts];
-        let mut barrier_grid = vec![0.0f64; total_grid_pts];
-        let mut flood_grid = vec![0.0f64; total_grid_pts];
-        let mut spread_grid = vec![0.0f64; total_grid_pts];
-        let mut lava_grid = vec![0.0f64; total_grid_pts];
-        let mut regs = vec![f64x4::splat(0.0); self.router.program.instructions.len()];
-
-        let mut idx = 0;
-        while idx < total_grid_pts {
-            let mut xs = [0i32; 4];
-            let mut ys = [0i32; 4];
-            let mut zs = [0i32; 4];
-            let count = (total_grid_pts - idx).min(4);
-            for lane in 0..4 {
-                let src = idx + lane.min(count - 1);
-                xs[lane] = gx_buf[src];
-                ys[lane] = gy_buf[src];
-                zs[lane] = gz_buf[src];
+        // 3. Compute preliminary surface height TOP-DOWN BEFORE aquifer/block filling,
+        //    matching vanilla `NoiseChunk.computePreliminarySurfaceLevel` (`> 0.390625`).
+        let fallback_prelim = min_y - 16;
+        let mut prelim_grid = vec![fallback_prelim; col_count];
+        for cz in 0..grid_xz {
+            for cx in 0..grid_xz {
+                for cy in (0..grid_y).rev() {
+                    if initial_density_grid[grid_idx(cx, cy, cz)] > 0.390625 {
+                        prelim_grid[cz * grid_xz + cx] = min_y + (cy * ch) as i32;
+                        break;
+                    }
+                }
             }
-
-            self.eval_program_4x(xs, ys, zs, &mut regs);
-
-            let d_arr = regs[self.router.final_density as usize].to_array();
-            let b_arr = regs[self.router.barrier as usize].to_array();
-            let f_arr = regs[self.router.fluid_level_floodedness as usize].to_array();
-            let s_arr = regs[self.router.fluid_level_spread as usize].to_array();
-            let l_arr = regs[self.router.lava as usize].to_array();
-
-            for lane in 0..count {
-                let dst = idx + lane;
-                density_grid[dst] = d_arr[lane];
-                barrier_grid[dst] = b_arr[lane];
-                flood_grid[dst] = f_arr[lane];
-                spread_grid[dst] = s_arr[lane];
-                lava_grid[dst] = l_arr[lane];
+        }
+        let mut prelim_surface = [fallback_prelim; 256];
+        for lz in 0..16 {
+            let cz = (lz / cw).min(grid_xz - 1);
+            for lx in 0..16 {
+                let cx = (lx / cw).min(grid_xz - 1);
+                prelim_surface[(lz << 4) | lx] = prelim_grid[cz * grid_xz + cx];
             }
-            idx += 4;
         }
 
-        // Compute biomes (4x(height/4)x4 quart grid)
+        // 4. Compute biomes (4x(height/4)x4 quart grid) only if not supplied by server (`FullOffload`).
         let quart_y_count = height / 4;
         let biomes = if let Some(pre) = precomputed_biomes {
             pre.to_vec()
@@ -394,41 +1072,72 @@ impl NoiseChunkEvaluator {
             self.compute_biomes(chunk_x, chunk_z, quart_y_count, &mut regs)
         };
 
-        // Preliminary surface height per 16x16 column
-        let mut prelim_surface = [min_y; 256];
-        let grid_idx = |cx: usize, cy: usize, cz: usize| (cy * grid_xz + cz) * grid_xz + cx;
-
+        // 5. Fill 16 x height x 16 block states via vanilla-faithful trilinear interpolation
+        //    of `Op::Interpolated` boundaries + post-interp `squeeze`/`noodle` + cached aquifer.
         let mut blocks = vec![self.config.air_state; height * 256];
-        let mut disabled_aquifer = DisabledAquifer {
+        let disabled_aquifer = DisabledAquifer {
             sea_level: self.config.sea_level,
             default_fluid: self.config.default_fluid_state,
             air_state: self.config.air_state,
         };
-        let mut noise_aquifer = NoiseBasedAquifer {
-            sea_level: self.config.sea_level,
+        let mut noise_aquifer = self.config.aquifers_enabled.then(|| {
+            NoiseBasedAquifer::for_chunk(
+                base_x,
+                base_z,
+                min_y,
+                height as i32,
+                self.config.sea_level,
+                self.config.default_fluid_state,
+                self.config.lava_state,
+                self.config.air_state,
+                self.config.default_block_state,
+                &self.aquifer_random,
+            )
+        });
+        let mut aquifer_sampler = ChunkAquiferSampler {
+            eval: self,
+            base_x,
+            base_z,
             min_y,
-            default_fluid: self.config.default_fluid_state,
-            lava_state: self.config.lava_state,
-            air_state: self.config.air_state,
-            default_block: self.config.default_block_state,
-            positional_random: &self.positional_random,
+            cw,
+            ch,
+            grid_xz,
+            grid_y,
+            fallback_prelim,
+            prelim_grid: &prelim_grid,
+            out_of_chunk_prelim: HashMap::new(),
+            scalar_regs: vec![0.0f64; num_insts],
         };
 
-        // Trilinear interpolation across each noise cell
+        let mut cache_vals = if has_interp {
+            vec![0.0f64; num_insts]
+        } else {
+            Vec::new()
+        };
+        let mut cache_stamps = if has_interp {
+            vec![0u32; num_insts]
+        } else {
+            Vec::new()
+        };
+        let mut stamp: u32 = 0;
+
         let inv_cw = 1.0 / (cw as f64);
         let inv_ch = 1.0 / (ch as f64);
+        let default_block = self.config.default_block_state;
 
         for cy in 0..cells_y {
             for cz in 0..cells_xz {
                 for cx in 0..cells_xz {
-                    let i000 = grid_idx(cx, cy, cz);
-                    let i100 = grid_idx(cx + 1, cy, cz);
-                    let i010 = grid_idx(cx, cy + 1, cz);
-                    let i110 = grid_idx(cx + 1, cy + 1, cz);
-                    let i001 = grid_idx(cx, cy, cz + 1);
-                    let i101 = grid_idx(cx + 1, cy, cz + 1);
-                    let i011 = grid_idx(cx, cy + 1, cz + 1);
-                    let i111 = grid_idx(cx + 1, cy + 1, cz + 1);
+                    let corners = [
+                        grid_idx(cx, cy, cz),
+                        grid_idx(cx + 1, cy, cz),
+                        grid_idx(cx, cy + 1, cz),
+                        grid_idx(cx + 1, cy + 1, cz),
+                        grid_idx(cx, cy, cz + 1),
+                        grid_idx(cx + 1, cy, cz + 1),
+                        grid_idx(cx, cy + 1, cz + 1),
+                        grid_idx(cx + 1, cy + 1, cz + 1),
+                    ];
 
                     for ly in 0..ch {
                         let dy = (ly as f64) * inv_ch;
@@ -445,54 +1154,56 @@ impl NoiseChunkEvaluator {
                                 let local_x = cx * cw + lx;
                                 let wx = base_x + local_x as i32;
 
-                                let density = lerp3(
-                                    dx,
-                                    dy,
-                                    dz,
-                                    density_grid[i000],
-                                    density_grid[i100],
-                                    density_grid[i010],
-                                    density_grid[i110],
-                                    density_grid[i001],
-                                    density_grid[i101],
-                                    density_grid[i011],
-                                    density_grid[i111],
-                                );
+                                let density = if has_interp {
+                                    stamp += 1;
+                                    self.eval_post_interp_scalar(
+                                        self.router.final_density,
+                                        wx,
+                                        wy,
+                                        wz,
+                                        dx,
+                                        dy,
+                                        dz,
+                                        &corners,
+                                        &interp_grids,
+                                        &mut cache_vals,
+                                        &mut cache_stamps,
+                                        stamp,
+                                    )
+                                } else {
+                                    let g = &interp_grids[0];
+                                    lerp3(
+                                        dx,
+                                        dy,
+                                        dz,
+                                        g[corners[0]],
+                                        g[corners[1]],
+                                        g[corners[2]],
+                                        g[corners[3]],
+                                        g[corners[4]],
+                                        g[corners[5]],
+                                        g[corners[6]],
+                                        g[corners[7]],
+                                    )
+                                };
 
                                 let state = if density > 0.0 {
+                                    default_block
+                                } else if let Some(aq) = &mut noise_aquifer {
                                     let col = (local_z << 4) | local_x;
-                                    if wy > prelim_surface[col] {
-                                        prelim_surface[col] = wy;
-                                    }
-                                    self.config.default_block_state
+                                    aq.compute_substance(
+                                        wx,
+                                        wy,
+                                        wz,
+                                        density,
+                                        prelim_surface[col],
+                                        &mut aquifer_sampler,
+                                    )
+                                    .unwrap_or(default_block)
                                 } else {
-                                    let col = (local_z << 4) | local_x;
-                                    let opt = if self.config.aquifers_enabled {
-                                        noise_aquifer.compute_substance(
-                                            wx,
-                                            wy,
-                                            wz,
-                                            density,
-                                            barrier_grid[i000],
-                                            flood_grid[i000],
-                                            spread_grid[i000],
-                                            lava_grid[i000],
-                                            prelim_surface[col],
-                                        )
-                                    } else {
-                                        disabled_aquifer.compute_substance(
-                                            wx,
-                                            wy,
-                                            wz,
-                                            density,
-                                            0.0,
-                                            0.0,
-                                            0.0,
-                                            0.0,
-                                            prelim_surface[col],
-                                        )
-                                    };
-                                    opt.unwrap_or(self.config.default_block_state)
+                                    disabled_aquifer
+                                        .compute_substance(wy, density)
+                                        .unwrap_or(default_block)
                                 };
 
                                 blocks[((rel_y << 4) | local_z) << 4 | local_x] = state;
@@ -503,7 +1214,7 @@ impl NoiseChunkEvaluator {
             }
         }
 
-        // Apply declarative SurfaceRules if present
+        // 6. Apply declarative SurfaceRules if present (`FullOffload` only; empty in `NoiseOnly`).
         if let Some(rule) = &self.surface_rule {
             self.apply_surface_rules(
                 rule,
@@ -587,7 +1298,6 @@ impl NoiseChunkEvaluator {
                         (self.surface_depth_noise.get_value(wx as f64, 0.0, wz as f64) * 2.75
                             + 3.0) as i32;
 
-                    // Find highest solid voxel in this column for prelim surface estimate
                     let mut top_solid_vy: Option<usize> = None;
                     for vy in (0..height_voxels).rev() {
                         let b = blocks[(vy * 32 + vz) * 32 + vx];
@@ -602,7 +1312,13 @@ impl NoiseChunkEvaluator {
 
                     let top_wy = (min_y + (top_vy as i32) * vs + half_vs).min(max_y);
                     let biome_id = if let Some(source) = &self.biome_source {
-                        self.eval_program_4x([wx; 4], [top_wy; 4], [wz; 4], &mut regs);
+                        self.eval_ops_4x(
+                            &self.router.biome_ops,
+                            [wx; 4],
+                            [top_wy; 4],
+                            [wz; 4],
+                            &mut regs,
+                        );
                         let target = TargetPoint::from_floats(
                             regs[self.router.temperature as usize].to_array()[0] as f32,
                             regs[self.router.vegetation as usize].to_array()[0] as f32,
@@ -611,12 +1327,16 @@ impl NoiseChunkEvaluator {
                             regs[self.router.depth as usize].to_array()[0] as f32,
                             regs[self.router.ridges as usize].to_array()[0] as f32,
                         );
-                        source.sample(wx.div_euclid(4), top_wy.div_euclid(4), wz.div_euclid(4), &target)
+                        source.sample(
+                            wx.div_euclid(4),
+                            top_wy.div_euclid(4),
+                            wz.div_euclid(4),
+                            &target,
+                        )
                     } else {
                         0
                     };
 
-                    // Evaluate surface rule for top 4 solid voxels of the column (visible LOD crust)
                     let mut stone_depth_above = 0i32;
                     let mut water_height = i32::MIN;
                     for vy in (0..height_voxels).rev() {
@@ -692,7 +1412,7 @@ impl NoiseChunkEvaluator {
                 let ys = [wy; 4];
                 let zs = [wz; 4];
 
-                self.eval_program_4x(xs, ys, zs, regs);
+                self.eval_ops_4x(&self.router.biome_ops, xs, ys, zs, regs);
 
                 let temp = regs[self.router.temperature as usize].to_array();
                 let humid = regs[self.router.vegetation as usize].to_array();
@@ -710,7 +1430,12 @@ impl NoiseChunkEvaluator {
                         depth[qx] as f32,
                         ridge[qx] as f32,
                     );
-                    let id = source.sample(base_qx + qx as i32, base_qy + qy as i32, base_qz + qz as i32, &target);
+                    let id = source.sample(
+                        base_qx + qx as i32,
+                        base_qy + qy as i32,
+                        base_qz + qz as i32,
+                        &target,
+                    );
                     biomes[((qy << 2) | qz) << 2 | qx] = id;
                 }
             }
@@ -738,7 +1463,8 @@ impl NoiseChunkEvaluator {
                 let col = (lz << 4) | lx;
                 let prelim = prelim_surface[col];
 
-                let surface_depth_val = self.surface_depth_noise.get_value(wx as f64, 0.0, wz as f64);
+                let surface_depth_val =
+                    self.surface_depth_noise.get_value(wx as f64, 0.0, wz as f64);
                 let surface_depth = (surface_depth_val * 2.75 + 3.0) as i32;
                 let steep = is_column_steep(prelim_surface, lx, lz);
 
@@ -862,7 +1588,8 @@ impl NoiseChunkEvaluator {
                     } else {
                         0
                     };
-                    ctx.y + extra >= ctx.water_height + *offset + ctx.surface_depth * *surface_depth_multiplier
+                    ctx.y + extra
+                        >= ctx.water_height + *offset + ctx.surface_depth * *surface_depth_multiplier
                 }
             }
             SurfaceCondition::StoneDepth {
@@ -899,9 +1626,7 @@ impl NoiseChunkEvaluator {
                     false
                 } else {
                     let prob = clamped_map(ctx.y as f64, lo as f64, hi as f64, 1.0, 0.0);
-                    let mut rng = self
-                        .positional_random
-                        .from_hash_of(random_name);
+                    let mut rng = self.positional_random.from_hash_of(random_name);
                     let _ = rng.next_long();
                     let mut pos_rng = self.positional_random.at(ctx.x, ctx.y, ctx.z);
                     (pos_rng.next_float() as f64) < prob
@@ -909,6 +1634,134 @@ impl NoiseChunkEvaluator {
             }
             SurfaceCondition::Not(inner) => !self.eval_surface_condition(inner, ctx),
         }
+    }
+}
+
+/// Chunk-scoped `AquiferSampler` evaluating aquifer noises and out-of-chunk preliminary surface
+/// probes lazily with per-chunk caching so adjacent chunks agree identically at borders.
+struct ChunkAquiferSampler<'a> {
+    eval: &'a NoiseChunkEvaluator,
+    base_x: i32,
+    base_z: i32,
+    min_y: i32,
+    cw: usize,
+    ch: usize,
+    grid_xz: usize,
+    grid_y: usize,
+    fallback_prelim: i32,
+    prelim_grid: &'a [i32],
+    out_of_chunk_prelim: HashMap<(i32, i32), i32>,
+    scalar_regs: Vec<f64>,
+}
+
+impl AquiferSampler for ChunkAquiferSampler<'_> {
+    fn prelim_surface(&mut self, block_x: i32, block_z: i32) -> i32 {
+        let qx_block = floor_div(block_x, 4) * 4;
+        let qz_block = floor_div(block_z, 4) * 4;
+
+        // O(1) lookup for columns already evaluated in this chunk's terrain grid.
+        if self.cw == 4 {
+            let rx = qx_block - self.base_x;
+            let rz = qz_block - self.base_z;
+            if rx >= 0 && rx <= 16 && rz >= 0 && rz <= 16 {
+                let cx = (rx / 4) as usize;
+                let cz = (rz / 4) as usize;
+                return self.prelim_grid[cz * self.grid_xz + cx];
+            }
+        }
+
+        if let Some(&cached) = self.out_of_chunk_prelim.get(&(qx_block, qz_block)) {
+            return cached;
+        }
+
+        // Compute `initial_density_without_jaggedness` top-down for out-of-chunk Voronoi neighbor.
+        self.eval.eval_ops_scalar(
+            &self.eval.router.prelim_2d_ops,
+            qx_block,
+            0,
+            qz_block,
+            &mut self.scalar_regs,
+        );
+        let init_reg = self.eval.router.initial_density_without_jaggedness as usize;
+        let mut found = self.fallback_prelim;
+        for cy in (0..self.grid_y).rev() {
+            let wy = self.min_y + (cy * self.ch) as i32;
+            self.eval.eval_ops_scalar(
+                &self.eval.router.prelim_3d_ops,
+                qx_block,
+                wy,
+                qz_block,
+                &mut self.scalar_regs,
+            );
+            if self.scalar_regs[init_reg] > 0.390625 {
+                found = wy;
+                break;
+            }
+        }
+        self.out_of_chunk_prelim.insert((qx_block, qz_block), found);
+        found
+    }
+
+    #[inline]
+    fn floodedness(&mut self, block_x: i32, block_y: i32, block_z: i32) -> f64 {
+        self.eval.eval_ops_scalar(
+            &self.eval.router.floodedness_ops,
+            block_x,
+            block_y,
+            block_z,
+            &mut self.scalar_regs,
+        );
+        self.scalar_regs[self.eval.router.fluid_level_floodedness as usize]
+    }
+
+    #[inline]
+    fn spread(&mut self, cell_x: i32, cell_y: i32, cell_z: i32) -> f64 {
+        self.eval.eval_ops_scalar(
+            &self.eval.router.spread_ops,
+            cell_x,
+            cell_y,
+            cell_z,
+            &mut self.scalar_regs,
+        );
+        self.scalar_regs[self.eval.router.fluid_level_spread as usize]
+    }
+
+    #[inline]
+    fn lava(&mut self, cell_x: i32, cell_y: i32, cell_z: i32) -> f64 {
+        self.eval.eval_ops_scalar(
+            &self.eval.router.lava_ops,
+            cell_x,
+            cell_y,
+            cell_z,
+            &mut self.scalar_regs,
+        );
+        self.scalar_regs[self.eval.router.lava as usize]
+    }
+
+    #[inline]
+    fn barrier(&mut self, block_x: i32, block_y: i32, block_z: i32) -> f64 {
+        self.eval.eval_ops_scalar(
+            &self.eval.router.barrier_ops,
+            block_x,
+            block_y,
+            block_z,
+            &mut self.scalar_regs,
+        );
+        self.scalar_regs[self.eval.router.barrier as usize]
+    }
+
+    #[inline]
+    fn is_deep_dark(&mut self, block_x: i32, block_y: i32, block_z: i32) -> bool {
+        self.eval.eval_ops_scalar(
+            &self.eval.router.deep_dark_ops,
+            block_x,
+            block_y,
+            block_z,
+            &mut self.scalar_regs,
+        );
+        let erosion = self.scalar_regs[self.eval.router.erosion as usize];
+        let depth = self.scalar_regs[self.eval.router.depth as usize];
+        erosion < (-0.225_f32) as f64 && depth > (0.9_f32) as f64
     }
 }
 
@@ -952,7 +1805,6 @@ fn eval_spline_lane(sp: &SplineNode, regs: &[f64x4], lane: usize) -> f32 {
                 let vn = eval_spline_lane(&points[last].value, regs, lane);
                 return vn + points[last].derivative * (c - points[last].location);
             }
-            // Binary search interval
             let mut lo = 0;
             let mut hi = last;
             while lo + 1 < hi {
@@ -972,7 +1824,48 @@ fn eval_spline_lane(sp: &SplineNode, regs: &[f64x4], lane: usize) -> f32 {
             let a = p0.derivative * dx - (v1 - v0);
             let b = -p1.derivative * dx + (v1 - v0);
             let linear = v0 + t * (v1 - v0);
-            linear + t * (1.0 - t) * (a * (1.0 - t) + b * t)
+            linear + t * (1.0 - t) * (a + t * (b - a))
+        }
+    }
+}
+
+fn eval_spline_scalar(sp: &SplineNode, regs: &[f64]) -> f32 {
+    match sp {
+        SplineNode::Constant(v) => *v,
+        SplineNode::Multipoint { coordinate, points } => {
+            if points.is_empty() {
+                return 0.0;
+            }
+            let c = regs[*coordinate as usize] as f32;
+            if c <= points[0].location {
+                let v0 = eval_spline_scalar(&points[0].value, regs);
+                return v0 + points[0].derivative * (c - points[0].location);
+            }
+            let last = points.len() - 1;
+            if c >= points[last].location {
+                let vn = eval_spline_scalar(&points[last].value, regs);
+                return vn + points[last].derivative * (c - points[last].location);
+            }
+            let mut lo = 0;
+            let mut hi = last;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if points[mid].location <= c {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let p0 = &points[lo];
+            let p1 = &points[lo + 1];
+            let dx = p1.location - p0.location;
+            let t = (c - p0.location) / dx;
+            let v0 = eval_spline_scalar(&p0.value, regs);
+            let v1 = eval_spline_scalar(&p1.value, regs);
+            let a = p0.derivative * dx - (v1 - v0);
+            let b = -p1.derivative * dx + (v1 - v0);
+            let linear = v0 + t * (v1 - v0);
+            linear + t * (1.0 - t) * (a + t * (b - a))
         }
     }
 }
@@ -980,7 +1873,7 @@ fn eval_spline_lane(sp: &SplineNode, regs: &[f64x4], lane: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc_worldgen_ir::DensityNode;
+    use mc_worldgen_ir::{DensityNode, NoiseParameters};
 
     #[test]
     fn evaluator_generates_deterministic_chunk() {
@@ -1019,7 +1912,8 @@ mod tests {
             aquifers_enabled: false,
             ..Default::default()
         };
-        let eval = NoiseChunkEvaluator::new(config, &ir, None, Some(BiomeSource::Fixed(7))).unwrap();
+        let eval =
+            NoiseChunkEvaluator::new(config, &ir, None, Some(BiomeSource::Fixed(7))).unwrap();
         let chunk = eval.generate_chunk(0, 0, None);
         assert_eq!(chunk.blocks.len(), 128 * 256);
         assert_eq!(chunk.biomes.len(), (128 / 4) * 16);
@@ -1030,5 +1924,234 @@ mod tests {
         // Top y=63 -> rel_y=127 -> air (0)
         assert_eq!(chunk.blocks[(127 << 4) << 4], 0);
         assert!(chunk.biomes.iter().all(|&b| b == 7));
+    }
+
+    #[test]
+    fn interpolated_squeeze_matches_vanilla_zero_crossing() {
+        // Reproduce vanilla's `squeeze(mul(0.64, interpolated(raw)))` where `raw` goes from
+        // +5.0 at y=0 to -1.0 at y=8.
+        // Vanilla interpolates `raw` FIRST: zero-crossing is at y = 5/6 * 8 = 6.67 (y=0..6 solid, y=7 air).
+        // Interpolating AFTER `squeeze` would wrongly place the zero-crossing around y=4.78 (y=5..6 air)!
+        let ir = NoiseRouterIr {
+            noises: vec![],
+            nodes: vec![
+                DensityNode::Constant(0.0),  // 0
+                DensityNode::Constant(0.64), // 1
+                DensityNode::YClampedGradient {
+                    from_y: 0,
+                    to_y: 8,
+                    from_value: 5.0,
+                    to_value: -1.0,
+                }, // 2
+                DensityNode::Interpolated(2), // 3
+                DensityNode::Mul(1, 3),       // 4
+                DensityNode::Squeeze(4),      // 5
+            ],
+            barrier: 0,
+            fluid_level_floodedness: 0,
+            fluid_level_spread: 0,
+            lava: 0,
+            temperature: 0,
+            vegetation: 0,
+            continents: 0,
+            erosion: 0,
+            depth: 0,
+            ridges: 0,
+            initial_density_without_jaggedness: 2,
+            final_density: 5,
+            vein_toggle: 0,
+            vein_ridged: 0,
+            vein_gap: 0,
+        };
+
+        let config = WorldGenConfig {
+            min_y: 0,
+            height: 16,
+            sea_level: -64,
+            aquifers_enabled: false,
+            ..Default::default()
+        };
+        let eval = NoiseChunkEvaluator::new(config, &ir, None, None).unwrap();
+        let chunk = eval.generate_chunk(0, 0, None);
+        // y=0..=6: lerp(y/8, 5.0, -1.0) > 0 => stone (1)
+        for y in 0..=6usize {
+            assert_eq!(
+                chunk.blocks[(y << 4) << 4],
+                1,
+                "expected solid stone at y={y} with pre-squeeze interpolation"
+            );
+        }
+        // y=7: lerp(7/8, 5.0, -1.0) = -0.25 <= 0 => air (0)
+        assert_eq!(chunk.blocks[(7 << 4) << 4], 0);
+    }
+
+    #[test]
+    fn underground_dry_cave_below_sea_level_is_not_flooded() {
+        // Surface is at y=80 (above sea_level=63), with a cave carved at y in [16, 32)
+        // (both y=16 and y=24 cell corners have density=-1.0) and a deep cave at y in [-64, -48).
+        let make_ir = |floodedness: f64| NoiseRouterIr {
+            noises: vec![],
+            nodes: vec![
+                DensityNode::Constant(0.0),         // 0
+                DensityNode::Constant(floodedness), // 1
+                DensityNode::YClampedGradient {
+                    from_y: 72,
+                    to_y: 88,
+                    from_value: 2.0,
+                    to_value: -2.0,
+                }, // 2: initial_density (> 0.390625 up to y=72+)
+                DensityNode::YClampedGradient {
+                    from_y: -64,
+                    to_y: 128,
+                    from_value: -64.0,
+                    to_value: 128.0,
+                }, // 3: y coordinate
+                DensityNode::Constant(-1.0),        // 4: air inside cave
+                DensityNode::RangeChoice {
+                    input: 3,
+                    min_inclusive: 16.0,
+                    max_exclusive: 32.0,
+                    when_in_range: 4,
+                    when_out_of_range: 2,
+                }, // 5: upper cave at y=16..24
+                DensityNode::RangeChoice {
+                    input: 3,
+                    min_inclusive: -64.0,
+                    max_exclusive: -48.0,
+                    when_in_range: 4,
+                    when_out_of_range: 5,
+                }, // 6: final_density with deep cave at y=-64..-56 too
+            ],
+            barrier: 0,
+            fluid_level_floodedness: 1,
+            fluid_level_spread: 0,
+            lava: 0,
+            temperature: 0,
+            vegetation: 0,
+            continents: 0,
+            erosion: 0,
+            depth: 0,
+            ridges: 0,
+            initial_density_without_jaggedness: 2,
+            final_density: 6,
+            vein_toggle: 0,
+            vein_ridged: 0,
+            vein_gap: 0,
+        };
+
+        let config = WorldGenConfig {
+            seed: 42,
+            min_y: -64,
+            height: 192,
+            sea_level: 63,
+            aquifers_enabled: true,
+            ..Default::default()
+        };
+
+        // 1. Dry cave (floodedness = -0.5 <= 0.4): y=20 must stay AIR (0), y=-60 must be LAVA (11)
+        let eval_dry = NoiseChunkEvaluator::new(config.clone(), &make_ir(-0.5), None, None).unwrap();
+        let chunk_dry = eval_dry.generate_chunk(0, 0, None);
+        let rel_y_20 = (20 - (-64)) as usize;
+        let rel_y_m60 = (-60 - (-64)) as usize;
+        assert_eq!(
+            chunk_dry.blocks[(rel_y_20 << 4) << 4],
+            0,
+            "dry underground cave at y=20 must not flood with sea-level water"
+        );
+        assert_eq!(
+            chunk_dry.blocks[(rel_y_m60 << 4) << 4],
+            11,
+            "deep cave below y=-54 must fill with lava"
+        );
+
+        // 2. Flooded cave (floodedness = 0.9 > 0.8): y=20 must flood with WATER (9)
+        let eval_wet = NoiseChunkEvaluator::new(config, &make_ir(0.9), None, None).unwrap();
+        let chunk_wet = eval_wet.generate_chunk(0, 0, None);
+        assert_eq!(
+            chunk_wet.blocks[(rel_y_20 << 4) << 4],
+            9,
+            "flooded underground cave (floodedness=0.9) at y=20 must fill with water"
+        );
+    }
+
+    #[test]
+    fn column_cached_2d_evaluation_matches_full_program_4x() {
+        let ir = NoiseRouterIr {
+            noises: vec![
+                (
+                    "minecraft:continentalness".to_string(),
+                    NoiseParameters {
+                        first_octave: -6,
+                        amplitudes: vec![1.0, 1.0, 2.0],
+                    },
+                ),
+                (
+                    "minecraft:offset".to_string(),
+                    NoiseParameters {
+                        first_octave: -3,
+                        amplitudes: vec![1.0, 1.0],
+                    },
+                ),
+            ],
+            nodes: vec![
+                DensityNode::Constant(0.0),           // 0
+                DensityNode::ShiftA { noise_idx: 1 }, // 1 (2D)
+                DensityNode::ShiftB { noise_idx: 1 }, // 2 (2D)
+                DensityNode::ShiftedNoise {
+                    shift_x: 1,
+                    shift_y: 0,
+                    shift_z: 2,
+                    xz_scale: 0.25,
+                    y_scale: 0.0,
+                    noise_idx: 0,
+                }, // 3 (2D)
+                DensityNode::FlatCache(3),            // 4 (2D)
+                DensityNode::YClampedGradient {
+                    from_y: -64,
+                    to_y: 64,
+                    from_value: 1.0,
+                    to_value: -1.0,
+                }, // 5 (3D)
+                DensityNode::Add(4, 5),               // 6 (3D)
+                DensityNode::Interpolated(6),         // 7
+            ],
+            barrier: 0,
+            fluid_level_floodedness: 0,
+            fluid_level_spread: 0,
+            lava: 0,
+            temperature: 0,
+            vegetation: 0,
+            continents: 4,
+            erosion: 0,
+            depth: 6,
+            ridges: 0,
+            initial_density_without_jaggedness: 6,
+            final_density: 7,
+            vein_toggle: 0,
+            vein_ridged: 0,
+            vein_gap: 0,
+        };
+
+        let eval = NoiseChunkEvaluator::new(WorldGenConfig::default(), &ir, None, None).unwrap();
+        assert!(!eval.router.terrain_grid_2d.is_empty());
+        assert!(!eval.router.terrain_grid_3d.is_empty());
+
+        let n = eval.router.program.instructions.len();
+        let mut full_regs = vec![f64x4::splat(0.0); n];
+        let mut split_regs = vec![f64x4::splat(0.0); n];
+
+        let xs = [16, 16, 16, 16];
+        let ys = [-64, -16, 0, 48];
+        let zs = [-32, -32, -32, -32];
+
+        eval.eval_program_4x(xs, ys, zs, &mut full_regs);
+        eval.eval_ops_4x(&eval.router.terrain_grid_2d, xs, [0; 4], zs, &mut split_regs);
+        eval.eval_ops_4x(&eval.router.terrain_grid_3d, xs, ys, zs, &mut split_regs);
+
+        let a = full_regs[eval.router.initial_density_without_jaggedness as usize].to_array();
+        let b = split_regs[eval.router.initial_density_without_jaggedness as usize].to_array();
+        for lane in 0..4 {
+            assert_eq!(a[lane].to_bits(), b[lane].to_bits());
+        }
     }
 }

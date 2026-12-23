@@ -93,13 +93,20 @@ pub enum Op {
     BlendAlpha,
     BlendOffset,
     BlendDensity(u32),
+    /// Trilinear cell-interpolation boundary (`DensityFunctions.Marker.Type.Interpolated`).
+    /// Evaluated at 4x8x4 cell corners during the grid pass and trilinearly interpolated per block
+    /// before post-interpolation ops (e.g., `mul(0.64)`, `squeeze`, `noodle` `range_choice`/`min`).
+    Interpolated(u32),
 }
 
-/// Single flat instruction paired with its cache scope hint.
+/// Single flat instruction paired with its cache scope hint and Y-independence flag.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledInst {
     pub op: Op,
     pub cache_hint: CacheHint,
+    /// `true` iff this instruction and all of its transitive dependencies are independent of `y`,
+    /// enabling once-per-column `(x, z)` evaluation instead of repeating at every Y level.
+    pub is_2d: bool,
 }
 
 /// Flat register bytecode program produced by [`compile_router`].
@@ -108,7 +115,8 @@ pub struct CompiledProgram {
     pub instructions: Vec<CompiledInst>,
 }
 
-/// Optimized `NoiseRouter` with register indices for each of the 15 vanilla outputs.
+/// Optimized `NoiseRouter` with register indices for each of the 15 vanilla outputs
+/// plus precomputed minimal dependency schedules for each evaluation stage.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledRouter {
     pub program: CompiledProgram,
@@ -127,6 +135,34 @@ pub struct CompiledRouter {
     pub vein_toggle: u32,
     pub vein_ridged: u32,
     pub vein_gap: u32,
+
+    /// Register indices of outermost `Op::Interpolated(src)` nodes reachable from `final_density`.
+    pub interp_nodes: Vec<u32>,
+    /// Source register (`src`) for each entry in `interp_nodes` (same length & order).
+    pub interp_sources: Vec<u32>,
+    /// Maps any register index -> `Some(slot)` into `interp_nodes` if it is an `Op::Interpolated` boundary.
+    pub interp_slot_of_reg: Vec<Option<usize>>,
+
+    /// 2D (Y-independent) instructions needed for the chunk terrain grid (`initial_density` + `interp_sources` or `final_density`).
+    pub terrain_grid_2d: Vec<u32>,
+    /// 3D (Y-dependent) instructions needed for the chunk terrain grid.
+    pub terrain_grid_3d: Vec<u32>,
+    /// Minimal 2D instructions needed to compute `initial_density_without_jaggedness` (for aquifer neighbor surface probes).
+    pub prelim_2d_ops: Vec<u32>,
+    /// Minimal 3D instructions needed to compute `initial_density_without_jaggedness`.
+    pub prelim_3d_ops: Vec<u32>,
+    /// Minimal instructions needed for `barrier` noise (evaluated lazily at aquifer boundaries).
+    pub barrier_ops: Vec<u32>,
+    /// Minimal instructions needed for `fluid_level_floodedness` (evaluated lazily per Voronoi center).
+    pub floodedness_ops: Vec<u32>,
+    /// Minimal instructions needed for `fluid_level_spread` (evaluated lazily per Voronoi center).
+    pub spread_ops: Vec<u32>,
+    /// Minimal instructions needed for `lava` noise (evaluated lazily per Voronoi center).
+    pub lava_ops: Vec<u32>,
+    /// Minimal instructions needed for `OverworldBiomeBuilder.isDeepDarkRegion` (`erosion` + `depth`).
+    pub deep_dark_ops: Vec<u32>,
+    /// Minimal instructions needed for 6D biome sampling (`temperature`..`ridges`).
+    pub biome_ops: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -156,15 +192,16 @@ enum CseKey {
     BlendAlpha,
     BlendOffset,
     BlendDensity(u32),
+    Interpolated(u32),
 }
 
 struct Compiler<'a> {
     nodes: &'a [DensityNode],
-    /// Maps input DAG NodeId -> compiled register index.
-    memo: Vec<Option<u32>>,
+    /// Maps `(force_y_zero as usize, input DAG NodeId)` -> compiled register index.
+    memo: [Vec<Option<u32>>; 2],
     /// Cycle detection stack.
     visiting: Vec<bool>,
-    /// Structural CSE table (key, cache_hint) -> register index.
+    /// Structural CSE table `(key, cache_hint)` -> register index.
     cse: AHashMap<(CseKey, CacheHint), u32>,
     instructions: Vec<CompiledInst>,
 }
@@ -174,7 +211,7 @@ impl<'a> Compiler<'a> {
         let len = nodes.len();
         Self {
             nodes,
-            memo: vec![None; len],
+            memo: [vec![None; len], vec![None; len]],
             visiting: vec![false; len],
             cse: AHashMap::with_capacity(len),
             instructions: Vec::with_capacity(len),
@@ -188,32 +225,100 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Sound Y-independence check: returns `true` ONLY if `op` does not depend on `y`
+    /// AND every operand register it references is also `is_2d == true`.
+    fn op_is_2d(&self, op: &Op) -> bool {
+        match op {
+            Op::Constant(_)
+            | Op::ShiftA { .. }
+            | Op::ShiftB { .. }
+            | Op::EndIslands
+            | Op::BlendAlpha
+            | Op::BlendOffset => true,
+            Op::Noise { y_scale, .. } => *y_scale == 0.0,
+            Op::ShiftedNoise {
+                shift_x,
+                shift_y,
+                shift_z,
+                y_scale,
+                ..
+            } => {
+                *y_scale == 0.0
+                    && self.instructions[*shift_x as usize].is_2d
+                    && self.instructions[*shift_y as usize].is_2d
+                    && self.instructions[*shift_z as usize].is_2d
+            }
+            Op::Shift { .. }
+            | Op::YClampedGradient { .. }
+            | Op::WeirdScaledSampler { .. }
+            | Op::BlendedNoise { .. }
+            | Op::Interpolated(_) => false,
+            Op::Add(a, b) | Op::Mul(a, b) | Op::Min(a, b) | Op::Max(a, b) => {
+                self.instructions[*a as usize].is_2d && self.instructions[*b as usize].is_2d
+            }
+            Op::Clamp { input, .. }
+            | Op::Abs(input)
+            | Op::Square(input)
+            | Op::Cube(input)
+            | Op::HalfNegative(input)
+            | Op::QuarterNegative(input)
+            | Op::Squeeze(input)
+            | Op::BlendDensity(input) => self.instructions[*input as usize].is_2d,
+            Op::RangeChoice {
+                input,
+                when_in_range,
+                when_out_of_range,
+                ..
+            } => {
+                self.instructions[*input as usize].is_2d
+                    && self.instructions[*when_in_range as usize].is_2d
+                    && self.instructions[*when_out_of_range as usize].is_2d
+            }
+            Op::Spline(sp) => self.spline_is_2d(sp),
+        }
+    }
+
+    fn spline_is_2d(&self, sp: &SplineNode) -> bool {
+        match sp {
+            SplineNode::Constant(_) => true,
+            SplineNode::Multipoint { coordinate, points } => {
+                self.instructions[*coordinate as usize].is_2d
+                    && points.iter().all(|p| self.spline_is_2d(&p.value))
+            }
+        }
+    }
+
     fn emit(&mut self, op: Op, cache_hint: CacheHint) -> u32 {
+        let is_2d = self.op_is_2d(&op);
         if let Some(key) = cse_key(&op) {
             if let Some(&existing) = self.cse.get(&(key.clone(), cache_hint)) {
                 return existing;
             }
             let reg = self.instructions.len() as u32;
-            self.instructions.push(CompiledInst { op, cache_hint });
+            self.instructions.push(CompiledInst { op, cache_hint, is_2d });
             self.cse.insert((key, cache_hint), reg);
             reg
         } else {
             let reg = self.instructions.len() as u32;
-            self.instructions.push(CompiledInst { op, cache_hint });
+            self.instructions.push(CompiledInst { op, cache_hint, is_2d });
             reg
         }
     }
 
-    fn compile_spline(&mut self, sp: &SplineNode) -> Result<SplineNode, IrError> {
+    fn compile_spline(
+        &mut self,
+        sp: &SplineNode,
+        force_y_zero: bool,
+    ) -> Result<SplineNode, IrError> {
         match sp {
             SplineNode::Constant(v) => Ok(SplineNode::Constant(*v)),
             SplineNode::Multipoint { coordinate, points } => {
-                let coord_reg = self.compile_node(*coordinate, CacheHint::None)?;
+                let coord_reg = self.compile_node(*coordinate, CacheHint::None, force_y_zero)?;
                 let mut out_points = Vec::with_capacity(points.len());
                 for p in points {
                     out_points.push(SplinePoint {
                         location: p.location,
-                        value: self.compile_spline(&p.value)?,
+                        value: self.compile_spline(&p.value, force_y_zero)?,
                         derivative: p.derivative,
                     });
                 }
@@ -225,13 +330,19 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn compile_node(&mut self, id: NodeId, inherited_hint: CacheHint) -> Result<u32, IrError> {
+    fn compile_node(
+        &mut self,
+        id: NodeId,
+        inherited_hint: CacheHint,
+        force_y_zero: bool,
+    ) -> Result<u32, IrError> {
         let idx = id as usize;
         if idx >= self.nodes.len() {
             return Err(IrError::InvalidNodeRef(id, self.nodes.len()));
         }
+        let fy_slot = usize::from(force_y_zero);
         if inherited_hint == CacheHint::None {
-            if let Some(reg) = self.memo[idx] {
+            if let Some(reg) = self.memo[fy_slot][idx] {
                 return Ok(reg);
             }
         }
@@ -250,7 +361,7 @@ impl<'a> Compiler<'a> {
                 Op::Noise {
                     noise_idx: *noise_idx,
                     xz_scale: *xz_scale,
-                    y_scale: *y_scale,
+                    y_scale: if force_y_zero { 0.0 } else { *y_scale },
                 },
                 inherited_hint,
             ),
@@ -262,16 +373,16 @@ impl<'a> Compiler<'a> {
                 y_scale,
                 noise_idx,
             } => {
-                let sx = self.compile_node(*shift_x, CacheHint::None)?;
-                let sy = self.compile_node(*shift_y, CacheHint::None)?;
-                let sz = self.compile_node(*shift_z, CacheHint::None)?;
+                let sx = self.compile_node(*shift_x, CacheHint::None, force_y_zero)?;
+                let sy = self.compile_node(*shift_y, CacheHint::None, force_y_zero)?;
+                let sz = self.compile_node(*shift_z, CacheHint::None, force_y_zero)?;
                 self.emit(
                     Op::ShiftedNoise {
                         shift_x: sx,
                         shift_y: sy,
                         shift_z: sz,
                         xz_scale: *xz_scale,
-                        y_scale: *y_scale,
+                        y_scale: if force_y_zero { 0.0 } else { *y_scale },
                         noise_idx: *noise_idx,
                     },
                     inherited_hint,
@@ -289,15 +400,17 @@ impl<'a> Compiler<'a> {
                 },
                 inherited_hint,
             ),
-            DensityNode::Shift { noise_idx } => self.emit(
-                Op::Shift {
-                    noise_idx: *noise_idx,
-                },
-                inherited_hint,
-            ),
+            DensityNode::Shift { noise_idx } => {
+                if force_y_zero {
+                    // Shift at y=0 samples (x*0.25, 0.0, z*0.25)*4.0, identical to ShiftA
+                    self.emit(Op::ShiftA { noise_idx: *noise_idx }, inherited_hint)
+                } else {
+                    self.emit(Op::Shift { noise_idx: *noise_idx }, inherited_hint)
+                }
+            }
             DensityNode::Add(a, b) => {
-                let ra = self.compile_node(*a, CacheHint::None)?;
-                let rb = self.compile_node(*b, CacheHint::None)?;
+                let ra = self.compile_node(*a, CacheHint::None, force_y_zero)?;
+                let rb = self.compile_node(*b, CacheHint::None, force_y_zero)?;
                 match (self.const_val(ra), self.const_val(rb)) {
                     (Some(ca), Some(cb)) => self.emit(Op::Constant(ca + cb), CacheHint::None),
                     (Some(0.0), None) => rb,
@@ -309,8 +422,8 @@ impl<'a> Compiler<'a> {
                 }
             }
             DensityNode::Mul(a, b) => {
-                let ra = self.compile_node(*a, CacheHint::None)?;
-                let rb = self.compile_node(*b, CacheHint::None)?;
+                let ra = self.compile_node(*a, CacheHint::None, force_y_zero)?;
+                let rb = self.compile_node(*b, CacheHint::None, force_y_zero)?;
                 match (self.const_val(ra), self.const_val(rb)) {
                     (Some(ca), Some(cb)) => self.emit(Op::Constant(ca * cb), CacheHint::None),
                     (Some(0.0), _) | (_, Some(0.0)) => {
@@ -325,8 +438,8 @@ impl<'a> Compiler<'a> {
                 }
             }
             DensityNode::Min(a, b) => {
-                let ra = self.compile_node(*a, CacheHint::None)?;
-                let rb = self.compile_node(*b, CacheHint::None)?;
+                let ra = self.compile_node(*a, CacheHint::None, force_y_zero)?;
+                let rb = self.compile_node(*b, CacheHint::None, force_y_zero)?;
                 if let (Some(ca), Some(cb)) = (self.const_val(ra), self.const_val(rb)) {
                     self.emit(Op::Constant(ca.min(cb)), CacheHint::None)
                 } else {
@@ -335,8 +448,8 @@ impl<'a> Compiler<'a> {
                 }
             }
             DensityNode::Max(a, b) => {
-                let ra = self.compile_node(*a, CacheHint::None)?;
-                let rb = self.compile_node(*b, CacheHint::None)?;
+                let ra = self.compile_node(*a, CacheHint::None, force_y_zero)?;
+                let rb = self.compile_node(*b, CacheHint::None, force_y_zero)?;
                 if let (Some(ca), Some(cb)) = (self.const_val(ra), self.const_val(rb)) {
                     self.emit(Op::Constant(ca.max(cb)), CacheHint::None)
                 } else {
@@ -345,7 +458,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             DensityNode::Clamp { input, min, max } => {
-                let r = self.compile_node(*input, CacheHint::None)?;
+                let r = self.compile_node(*input, CacheHint::None, force_y_zero)?;
                 if let Some(c) = self.const_val(r) {
                     self.emit(Op::Constant(c.clamp(*min, *max)), CacheHint::None)
                 } else {
@@ -360,7 +473,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             DensityNode::Abs(a) => {
-                let r = self.compile_node(*a, CacheHint::None)?;
+                let r = self.compile_node(*a, CacheHint::None, force_y_zero)?;
                 if let Some(c) = self.const_val(r) {
                     self.emit(Op::Constant(c.abs()), CacheHint::None)
                 } else {
@@ -368,7 +481,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             DensityNode::Square(a) => {
-                let r = self.compile_node(*a, CacheHint::None)?;
+                let r = self.compile_node(*a, CacheHint::None, force_y_zero)?;
                 if let Some(c) = self.const_val(r) {
                     self.emit(Op::Constant(c * c), CacheHint::None)
                 } else {
@@ -376,7 +489,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             DensityNode::Cube(a) => {
-                let r = self.compile_node(*a, CacheHint::None)?;
+                let r = self.compile_node(*a, CacheHint::None, force_y_zero)?;
                 if let Some(c) = self.const_val(r) {
                     self.emit(Op::Constant(c * c * c), CacheHint::None)
                 } else {
@@ -384,7 +497,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             DensityNode::HalfNegative(a) => {
-                let r = self.compile_node(*a, CacheHint::None)?;
+                let r = self.compile_node(*a, CacheHint::None, force_y_zero)?;
                 if let Some(c) = self.const_val(r) {
                     let v = if c > 0.0 { c } else { c * 0.5 };
                     self.emit(Op::Constant(v), CacheHint::None)
@@ -393,7 +506,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             DensityNode::QuarterNegative(a) => {
-                let r = self.compile_node(*a, CacheHint::None)?;
+                let r = self.compile_node(*a, CacheHint::None, force_y_zero)?;
                 if let Some(c) = self.const_val(r) {
                     let v = if c > 0.0 { c } else { c * 0.25 };
                     self.emit(Op::Constant(v), CacheHint::None)
@@ -402,7 +515,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             DensityNode::Squeeze(a) => {
-                let r = self.compile_node(*a, CacheHint::None)?;
+                let r = self.compile_node(*a, CacheHint::None, force_y_zero)?;
                 if let Some(c) = self.const_val(r) {
                     let cl = c.clamp(-1.0, 1.0);
                     let v = cl / 2.0 - cl * cl * cl / 24.0;
@@ -411,31 +524,59 @@ impl<'a> Compiler<'a> {
                     self.emit(Op::Squeeze(r), inherited_hint)
                 }
             }
-            DensityNode::Interpolated(a) => self.compile_node(*a, CacheHint::Interpolated)?,
-            DensityNode::FlatCache(a) => self.compile_node(*a, CacheHint::FlatCache)?,
-            DensityNode::Cache2D(a) => self.compile_node(*a, CacheHint::Cache2D)?,
-            DensityNode::CacheOnce(a) => self.compile_node(*a, CacheHint::CacheOnce)?,
-            DensityNode::CacheAllInCell(a) => self.compile_node(*a, CacheHint::CacheAllInCell)?,
+            DensityNode::Interpolated(a) => {
+                let r = self.compile_node(*a, CacheHint::None, force_y_zero)?;
+                if self.const_val(r).is_some() {
+                    r
+                } else {
+                    self.emit(Op::Interpolated(r), CacheHint::Interpolated)
+                }
+            }
+            DensityNode::FlatCache(a) => {
+                // Vanilla NoiseChunk.FlatCache always samples its wrapped expression at y = 0.
+                self.compile_node(*a, CacheHint::FlatCache, true)?
+            }
+            DensityNode::Cache2D(a) => self.compile_node(*a, CacheHint::Cache2D, force_y_zero)?,
+            DensityNode::CacheOnce(a) => {
+                self.compile_node(*a, CacheHint::CacheOnce, force_y_zero)?
+            }
+            DensityNode::CacheAllInCell(a) => {
+                self.compile_node(*a, CacheHint::CacheAllInCell, force_y_zero)?
+            }
             DensityNode::YClampedGradient {
                 from_y,
                 to_y,
                 from_value,
                 to_value,
-            } => self.emit(
-                Op::YClampedGradient {
-                    from_y: *from_y,
-                    to_y: *to_y,
-                    from_value: *from_value,
-                    to_value: *to_value,
-                },
-                inherited_hint,
-            ),
+            } => {
+                if force_y_zero {
+                    let t = (0.0 - *from_y as f64) / (*to_y as f64 - *from_y as f64);
+                    let v = if t < 0.0 {
+                        *from_value
+                    } else if t > 1.0 {
+                        *to_value
+                    } else {
+                        *from_value + t * (*to_value - *from_value)
+                    };
+                    self.emit(Op::Constant(v), CacheHint::None)
+                } else {
+                    self.emit(
+                        Op::YClampedGradient {
+                            from_y: *from_y,
+                            to_y: *to_y,
+                            from_value: *from_value,
+                            to_value: *to_value,
+                        },
+                        inherited_hint,
+                    )
+                }
+            }
             DensityNode::WeirdScaledSampler {
                 input,
                 noise_idx,
                 rarity_type,
             } => {
-                let r = self.compile_node(*input, CacheHint::None)?;
+                let r = self.compile_node(*input, CacheHint::None, force_y_zero)?;
                 self.emit(
                     Op::WeirdScaledSampler {
                         input: r,
@@ -452,9 +593,9 @@ impl<'a> Compiler<'a> {
                 when_in_range,
                 when_out_of_range,
             } => {
-                let ri = self.compile_node(*input, CacheHint::None)?;
-                let rin = self.compile_node(*when_in_range, CacheHint::None)?;
-                let rout = self.compile_node(*when_out_of_range, CacheHint::None)?;
+                let ri = self.compile_node(*input, CacheHint::None, force_y_zero)?;
+                let rin = self.compile_node(*when_in_range, CacheHint::None, force_y_zero)?;
+                let rout = self.compile_node(*when_out_of_range, CacheHint::None, force_y_zero)?;
                 if let Some(c) = self.const_val(ri) {
                     if c >= *min_inclusive && c < *max_exclusive {
                         rin
@@ -475,7 +616,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             DensityNode::Spline(sp) => {
-                let compiled_sp = self.compile_spline(sp)?;
+                let compiled_sp = self.compile_spline(sp, force_y_zero)?;
                 self.emit(Op::Spline(compiled_sp), inherited_hint)
             }
             DensityNode::BlendedNoise {
@@ -498,17 +639,109 @@ impl<'a> Compiler<'a> {
             DensityNode::BlendAlpha => self.emit(Op::BlendAlpha, inherited_hint),
             DensityNode::BlendOffset => self.emit(Op::BlendOffset, inherited_hint),
             DensityNode::BlendDensity(a) => {
-                let r = self.compile_node(*a, CacheHint::None)?;
+                let r = self.compile_node(*a, CacheHint::None, force_y_zero)?;
                 self.emit(Op::BlendDensity(r), inherited_hint)
             }
         };
 
         self.visiting[idx] = false;
         if inherited_hint == CacheHint::None {
-            self.memo[idx] = Some(reg);
+            self.memo[fy_slot][idx] = Some(reg);
         }
         Ok(reg)
     }
+}
+
+fn push_spline_deps(sp: &SplineNode, out: &mut Vec<u32>) {
+    if let SplineNode::Multipoint { coordinate, points } = sp {
+        out.push(*coordinate);
+        for p in points {
+            push_spline_deps(&p.value, out);
+        }
+    }
+}
+
+fn push_op_deps(op: &Op, out: &mut Vec<u32>) {
+    match op {
+        Op::Constant(_)
+        | Op::Noise { .. }
+        | Op::ShiftA { .. }
+        | Op::ShiftB { .. }
+        | Op::Shift { .. }
+        | Op::YClampedGradient { .. }
+        | Op::BlendedNoise { .. }
+        | Op::EndIslands
+        | Op::BlendAlpha
+        | Op::BlendOffset => {}
+        Op::ShiftedNoise {
+            shift_x,
+            shift_y,
+            shift_z,
+            ..
+        } => {
+            out.push(*shift_x);
+            out.push(*shift_y);
+            out.push(*shift_z);
+        }
+        Op::Add(a, b) | Op::Mul(a, b) | Op::Min(a, b) | Op::Max(a, b) => {
+            out.push(*a);
+            out.push(*b);
+        }
+        Op::Clamp { input, .. }
+        | Op::Abs(input)
+        | Op::Square(input)
+        | Op::Cube(input)
+        | Op::HalfNegative(input)
+        | Op::QuarterNegative(input)
+        | Op::Squeeze(input)
+        | Op::WeirdScaledSampler { input, .. }
+        | Op::BlendDensity(input)
+        | Op::Interpolated(input) => out.push(*input),
+        Op::RangeChoice {
+            input,
+            when_in_range,
+            when_out_of_range,
+            ..
+        } => {
+            out.push(*input);
+            out.push(*when_in_range);
+            out.push(*when_out_of_range);
+        }
+        Op::Spline(sp) => push_spline_deps(sp, out),
+    }
+}
+
+/// Collects all transitive register dependencies of `roots` in ascending (topological) order.
+/// When `stop_at_interp` is `true`, `Op::Interpolated(_)` nodes are recorded as leaves without
+/// recursing into their inner source expression.
+fn collect_reachable(insts: &[CompiledInst], roots: &[u32], stop_at_interp: bool) -> Vec<u32> {
+    let mut visited = vec![false; insts.len()];
+    let mut stack: Vec<u32> = roots.to_vec();
+    let mut deps_buf = Vec::with_capacity(8);
+
+    while let Some(r) = stack.pop() {
+        let idx = r as usize;
+        if idx >= insts.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        if stop_at_interp && matches!(insts[idx].op, Op::Interpolated(_)) {
+            continue;
+        }
+        deps_buf.clear();
+        push_op_deps(&insts[idx].op, &mut deps_buf);
+        for &d in &deps_buf {
+            if !visited[d as usize] {
+                stack.push(d);
+            }
+        }
+    }
+
+    visited
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.then_some(i as u32))
+        .collect()
 }
 
 fn cse_key(op: &Op) -> Option<CseKey> {
@@ -590,35 +823,96 @@ fn cse_key(op: &Op) -> Option<CseKey> {
         Op::BlendAlpha => CseKey::BlendAlpha,
         Op::BlendOffset => CseKey::BlendOffset,
         Op::BlendDensity(a) => CseKey::BlendDensity(a),
+        Op::Interpolated(a) => CseKey::Interpolated(a),
     })
 }
 
-/// Runs constant folding, CSE, and topological bytecode lowering over a [`NoiseRouterIr`].
+/// Runs constant folding, CSE, topological bytecode lowering, and per-stage liveness analysis
+/// over a [`NoiseRouterIr`].
 pub fn compile_router(ir: &NoiseRouterIr) -> Result<CompiledRouter, IrError> {
     ir.validate()?;
     let mut compiler = Compiler::new(&ir.nodes);
 
-    let barrier = compiler.compile_node(ir.barrier, CacheHint::None)?;
+    let barrier = compiler.compile_node(ir.barrier, CacheHint::None, false)?;
     let fluid_level_floodedness =
-        compiler.compile_node(ir.fluid_level_floodedness, CacheHint::None)?;
-    let fluid_level_spread = compiler.compile_node(ir.fluid_level_spread, CacheHint::None)?;
-    let lava = compiler.compile_node(ir.lava, CacheHint::None)?;
-    let temperature = compiler.compile_node(ir.temperature, CacheHint::None)?;
-    let vegetation = compiler.compile_node(ir.vegetation, CacheHint::None)?;
-    let continents = compiler.compile_node(ir.continents, CacheHint::None)?;
-    let erosion = compiler.compile_node(ir.erosion, CacheHint::None)?;
-    let depth = compiler.compile_node(ir.depth, CacheHint::None)?;
-    let ridges = compiler.compile_node(ir.ridges, CacheHint::None)?;
+        compiler.compile_node(ir.fluid_level_floodedness, CacheHint::None, false)?;
+    let fluid_level_spread =
+        compiler.compile_node(ir.fluid_level_spread, CacheHint::None, false)?;
+    let lava = compiler.compile_node(ir.lava, CacheHint::None, false)?;
+    let temperature = compiler.compile_node(ir.temperature, CacheHint::None, false)?;
+    let vegetation = compiler.compile_node(ir.vegetation, CacheHint::None, false)?;
+    let continents = compiler.compile_node(ir.continents, CacheHint::None, false)?;
+    let erosion = compiler.compile_node(ir.erosion, CacheHint::None, false)?;
+    let depth = compiler.compile_node(ir.depth, CacheHint::None, false)?;
+    let ridges = compiler.compile_node(ir.ridges, CacheHint::None, false)?;
     let initial_density_without_jaggedness =
-        compiler.compile_node(ir.initial_density_without_jaggedness, CacheHint::None)?;
-    let final_density = compiler.compile_node(ir.final_density, CacheHint::None)?;
-    let vein_toggle = compiler.compile_node(ir.vein_toggle, CacheHint::None)?;
-    let vein_ridged = compiler.compile_node(ir.vein_ridged, CacheHint::None)?;
-    let vein_gap = compiler.compile_node(ir.vein_gap, CacheHint::None)?;
+        compiler.compile_node(ir.initial_density_without_jaggedness, CacheHint::None, false)?;
+    let final_density = compiler.compile_node(ir.final_density, CacheHint::None, false)?;
+    let vein_toggle = compiler.compile_node(ir.vein_toggle, CacheHint::None, false)?;
+    let vein_ridged = compiler.compile_node(ir.vein_ridged, CacheHint::None, false)?;
+    let vein_gap = compiler.compile_node(ir.vein_gap, CacheHint::None, false)?;
+
+    let insts = compiler.instructions;
+
+    // Identify outermost `Op::Interpolated(src)` boundaries reachable from `final_density`.
+    let post_interp_reachable = collect_reachable(&insts, &[final_density], true);
+    let mut interp_nodes = Vec::new();
+    let mut interp_sources = Vec::new();
+    let mut interp_slot_of_reg = vec![None; insts.len()];
+    for &r in &post_interp_reachable {
+        if let Op::Interpolated(src) = insts[r as usize].op {
+            let slot = interp_nodes.len();
+            interp_nodes.push(r);
+            interp_sources.push(src);
+            interp_slot_of_reg[r as usize] = Some(slot);
+        }
+    }
+
+    // Minimal grid-pass roots: `initial_density_without_jaggedness` + all `interp_sources`
+    // (or `final_density` directly if the router contains no `Interpolated` markers).
+    let mut grid_roots = Vec::with_capacity(interp_sources.len() + 2);
+    grid_roots.push(initial_density_without_jaggedness);
+    if interp_sources.is_empty() {
+        grid_roots.push(final_density);
+    } else {
+        grid_roots.extend_from_slice(&interp_sources);
+    }
+    let grid_all = collect_reachable(&insts, &grid_roots, false);
+    let mut terrain_grid_2d = Vec::new();
+    let mut terrain_grid_3d = Vec::new();
+    for r in grid_all {
+        if insts[r as usize].is_2d {
+            terrain_grid_2d.push(r);
+        } else {
+            terrain_grid_3d.push(r);
+        }
+    }
+
+    let prelim_all = collect_reachable(&insts, &[initial_density_without_jaggedness], false);
+    let mut prelim_2d_ops = Vec::new();
+    let mut prelim_3d_ops = Vec::new();
+    for r in prelim_all {
+        if insts[r as usize].is_2d {
+            prelim_2d_ops.push(r);
+        } else {
+            prelim_3d_ops.push(r);
+        }
+    }
+
+    let barrier_ops = collect_reachable(&insts, &[barrier], false);
+    let floodedness_ops = collect_reachable(&insts, &[fluid_level_floodedness], false);
+    let spread_ops = collect_reachable(&insts, &[fluid_level_spread], false);
+    let lava_ops = collect_reachable(&insts, &[lava], false);
+    let deep_dark_ops = collect_reachable(&insts, &[erosion, depth], false);
+    let biome_ops = collect_reachable(
+        &insts,
+        &[temperature, vegetation, continents, erosion, depth, ridges],
+        false,
+    );
 
     Ok(CompiledRouter {
         program: CompiledProgram {
-            instructions: compiler.instructions,
+            instructions: insts,
         },
         barrier,
         fluid_level_floodedness,
@@ -635,6 +929,19 @@ pub fn compile_router(ir: &NoiseRouterIr) -> Result<CompiledRouter, IrError> {
         vein_toggle,
         vein_ridged,
         vein_gap,
+        interp_nodes,
+        interp_sources,
+        interp_slot_of_reg,
+        terrain_grid_2d,
+        terrain_grid_3d,
+        prelim_2d_ops,
+        prelim_3d_ops,
+        barrier_ops,
+        floodedness_ops,
+        spread_ops,
+        lava_ops,
+        deep_dark_ops,
+        biome_ops,
     })
 }
 

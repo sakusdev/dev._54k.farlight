@@ -104,10 +104,14 @@ impl WorldContextState {
     fn resolve_special_states(entries: &[BlockPaletteEntry]) -> (u32, u32) {
         let mut air_state = 0u32;
         let mut lava_state = 11u32;
+        let mut found_exact_lava = false;
         for e in entries {
             if (e.flags & BLOCK_FLAG_AIR) != 0 && e.name == "minecraft:air" {
                 air_state = e.state_id;
-            } else if e.name.starts_with("minecraft:lava") {
+            } else if e.name == "minecraft:lava[level=0]" || e.name == "minecraft:lava" {
+                lava_state = e.state_id;
+                found_exact_lava = true;
+            } else if !found_exact_lava && e.name.starts_with("minecraft:lava[") {
                 lava_state = e.state_id;
             }
         }
@@ -926,5 +930,18 @@ mod tests {
             .expect("build LOD 3 tile (16x16 = 256 chunks)");
         assert_eq!(rev3, 1);
         assert!(!quads3.is_empty());
+    }
+
+    #[test]
+    fn test_resolve_special_states_picks_source_lava_not_cauldron() {
+        let palette = vec![
+            BlockPaletteEntry { state_id: 0, name: "minecraft:air".to_string(), flags: BLOCK_FLAG_AIR },
+            BlockPaletteEntry { state_id: 70, name: "minecraft:lava[level=0]".to_string(), flags: BLOCK_FLAG_FLUID },
+            BlockPaletteEntry { state_id: 85, name: "minecraft:lava[level=15]".to_string(), flags: BLOCK_FLAG_FLUID },
+            BlockPaletteEntry { state_id: 500, name: "minecraft:lava_cauldron".to_string(), flags: 0 },
+        ];
+        let (air, lava) = WorldContextState::resolve_special_states(&palette);
+        assert_eq!(air, 0);
+        assert_eq!(lava, 70, "must select minecraft:lava[level=0] source block, never lava_cauldron");
     }
 }
