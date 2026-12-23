@@ -1,7 +1,9 @@
 //! Vanilla-faithful `PerlinNoise`, `NormalNoise` (DoublePerlinNoise), and `BlendedNoise`
 //! preserving exact octave summation order and coordinate wrapping.
 
-use mc_rng::{clamped_lerp, AnyPositionalFactory, PositionalRandomFactory, RandomSource};
+use mc_rng::{
+    clamped_lerp, AnyPositionalFactory, LegacyRandomSource, PositionalRandomFactory, RandomSource,
+};
 use mc_worldgen_ir::NoiseParameters;
 use wide::f64x4;
 
@@ -312,5 +314,172 @@ impl BlendedNoise {
         }
 
         clamped_lerp(min_val / 512.0, max_val / 512.0, blend) / 128.0
+    }
+}
+
+/// Vanilla 2D `net.minecraft.world.level.levelgen.synth.SimplexNoise` used by `EndIslandDensityFunction`.
+#[derive(Debug, Clone)]
+pub struct SimplexNoise {
+    p: [u8; 256],
+}
+
+const SIMPLEX_GRADIENT: [[f64; 3]; 16] = [
+    [1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [-1.0, -1.0, 0.0],
+    [1.0, 0.0, 1.0],
+    [-1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [-1.0, 0.0, -1.0],
+    [0.0, 1.0, 1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, -1.0, -1.0],
+    [1.0, 1.0, 0.0],
+    [0.0, -1.0, 1.0],
+    [-1.0, 1.0, 0.0],
+    [0.0, -1.0, -1.0],
+];
+
+impl SimplexNoise {
+    pub fn new<R: RandomSource>(rng: &mut R) -> Self {
+        let _xo = rng.next_double() * 256.0;
+        let _yo = rng.next_double() * 256.0;
+        let _zo = rng.next_double() * 256.0;
+        let mut p = [0u8; 256];
+        for (i, slot) in p.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        for i in 0..256 {
+            let j = rng.next_int_bound(256 - i as i32) as usize;
+            p.swap(i, i + j);
+        }
+        Self { p }
+    }
+
+    #[inline]
+    fn p_idx(&self, i: i32) -> i32 {
+        self.p[(i & 0xFF) as usize] as i32
+    }
+
+    #[inline]
+    fn corner_noise_2d(gi: usize, x: f64, y: f64) -> f64 {
+        let t = 0.5 - x * x - y * y;
+        if t < 0.0 {
+            0.0
+        } else {
+            let t2 = t * t;
+            let g = SIMPLEX_GRADIENT[gi];
+            t2 * t2 * (g[0] * x + g[1] * y)
+        }
+    }
+
+    /// 2D simplex noise matching `SimplexNoise.getValue(double x, double y)`.
+    #[inline]
+    pub fn get_value_2d(&self, x: f64, y: f64) -> f64 {
+        let sqrt3 = 3.0_f64.sqrt();
+        let f2 = 0.5 * (sqrt3 - 1.0);
+        let g2 = (3.0 - sqrt3) / 6.0;
+
+        let s = (x + y) * f2;
+        let i = (x + s).floor() as i32;
+        let j = (y + s).floor() as i32;
+        let t = ((i + j) as f64) * g2;
+        let x0 = x - ((i as f64) - t);
+        let y0 = y - ((j as f64) - t);
+
+        let (i1, j1) = if x0 > y0 { (1, 0) } else { (0, 1) };
+        let x1 = x0 - (i1 as f64) + g2;
+        let y1 = y0 - (j1 as f64) + g2;
+        let x2 = x0 - 1.0 + 2.0 * g2;
+        let y2 = y0 - 1.0 + 2.0 * g2;
+
+        let ii = i & 255;
+        let jj = j & 255;
+        let gi0 = (self.p_idx(ii + self.p_idx(jj)) % 12) as usize;
+        let gi1 = (self.p_idx(ii + i1 + self.p_idx(jj + j1)) % 12) as usize;
+        let gi2 = (self.p_idx(ii + 1 + self.p_idx(jj + 1)) % 12) as usize;
+
+        let n0 = Self::corner_noise_2d(gi0, x0, y0);
+        let n1 = Self::corner_noise_2d(gi1, x1, y1);
+        let n2 = Self::corner_noise_2d(gi2, x2, y2);
+        70.0 * (n0 + n1 + n2)
+    }
+}
+
+/// Vanilla 1.21.1 `DensityFunctions.EndIslandDensityFunction`.
+#[derive(Debug, Clone)]
+pub struct EndIslandDensity {
+    island_noise: SimplexNoise,
+}
+
+impl EndIslandDensity {
+    pub fn new(world_seed: i64) -> Self {
+        let mut rng = LegacyRandomSource::new(world_seed);
+        rng.consume_count(17292);
+        Self {
+            island_noise: SimplexNoise::new(&mut rng),
+        }
+    }
+
+    #[inline]
+    pub fn get_height_value(&self, i: i32, j: i32) -> f32 {
+        let k = i / 2;
+        let l = j / 2;
+        let m = i % 2;
+        let n = j % 2;
+
+        let dist = ((i as i64 * i as i64 + j as i64 * j as i64) as f32).sqrt();
+        let mut f = (100.0f32 - dist * 8.0f32).clamp(-100.0f32, 80.0f32);
+
+        for o in -12..=12 {
+            for p in -12..=12 {
+                let q = (k + o) as i64;
+                let r = (l + p) as i64;
+                if q * q + r * r > 4096 && self.island_noise.get_value_2d(q as f64, r as f64) < -0.9
+                {
+                    let g = ((q.abs() as f32) * 3439.0f32 + (r.abs() as f32) * 147.0f32) % 13.0f32
+                        + 9.0f32;
+                    let h = (m - o * 2) as f32;
+                    let s = (n - p * 2) as f32;
+                    let t = (100.0f32 - (h * h + s * s).sqrt() * g).clamp(-100.0f32, 80.0f32);
+                    if t > f {
+                        f = t;
+                    }
+                }
+            }
+        }
+        f
+    }
+
+    #[inline]
+    pub fn compute(&self, block_x: i32, block_z: i32) -> f64 {
+        ((self.get_height_value(block_x / 8, block_z / 8) as f64) - 8.0) / 128.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn end_island_density_produces_main_island_void_and_outer_islands() {
+        let end = EndIslandDensity::new(12345);
+        assert!(end.compute(0, 0) > 0.5);
+        assert!((end.compute(400, 0) - (-0.84375)).abs() < 1e-6);
+        let mut found_outer_island = false;
+        for bx in (1100..2500).step_by(32) {
+            for bz in (-800..800).step_by(32) {
+                if end.compute(bx, bz) > 0.0 {
+                    found_outer_island = true;
+                    break;
+                }
+            }
+            if found_outer_island {
+                break;
+            }
+        }
+        assert!(found_outer_island, "expected outer End islands beyond 1024 blocks");
     }
 }

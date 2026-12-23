@@ -12,7 +12,7 @@ use mc_worldgen_ir::{
 use wide::f64x4;
 
 use crate::aquifer::{Aquifer, DisabledAquifer, NoiseBasedAquifer};
-use crate::perlin::{BlendedNoise, NormalNoise};
+use crate::perlin::{BlendedNoise, EndIslandDensity, NormalNoise};
 
 /// Dimension-level generation settings synced from `RegisterWorldContext`.
 #[derive(Debug, Clone)]
@@ -73,6 +73,7 @@ pub struct NoiseChunkEvaluator {
     biome_source: Option<BiomeSource>,
     positional_random: AnyPositionalFactory,
     surface_depth_noise: NormalNoise,
+    end_islands: EndIslandDensity,
 }
 
 impl NoiseChunkEvaluator {
@@ -121,6 +122,7 @@ impl NoiseChunkEvaluator {
         };
         let surface_depth_noise =
             NormalNoise::create(&surface_params, &positional_random, "minecraft:surface");
+        let end_islands = EndIslandDensity::new(config.seed);
 
         Ok(Self {
             config,
@@ -131,6 +133,7 @@ impl NoiseChunkEvaluator {
             biome_source,
             positional_random,
             surface_depth_noise,
+            end_islands,
         })
     }
 
@@ -292,7 +295,12 @@ impl NoiseChunkEvaluator {
                         bn.compute(xs[3], ys[3], zs[3]),
                     ])
                 }
-                Op::EndIslands => f64x4::splat(-0.84375),
+                Op::EndIslands => f64x4::new([
+                    self.end_islands.compute(xs[0], zs[0]),
+                    self.end_islands.compute(xs[1], zs[1]),
+                    self.end_islands.compute(xs[2], zs[2]),
+                    self.end_islands.compute(xs[3], zs[3]),
+                ]),
                 Op::BlendAlpha => f64x4::splat(1.0),
                 Op::BlendOffset => f64x4::splat(0.0),
                 Op::BlendDensity(a) => regs[*a as usize],
